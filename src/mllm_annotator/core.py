@@ -7,13 +7,14 @@ import argparse
 import csv
 import hashlib
 import json
-import os
 import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from .config import ConfigError, get_api_key
 
 
 DEFAULT_PROCESS_MODEL = "gemini-3.1-flash-lite"
@@ -89,10 +90,6 @@ class MediaItem:
     label: str | None
 
 
-class ConfigError(Exception):
-    """Raised when user-provided inputs are inconsistent."""
-
-
 class RateLimitReached(Exception):
     """Raised when a Gemini request hits a quota/rate limit."""
 
@@ -137,38 +134,12 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
     atomic_write_json(path, state)
 
 
-def load_env_file(path: Path) -> None:
-    if not path.exists() or not path.is_file():
-        return
-
-    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key:
-            os.environ.setdefault(key, value)
-
-
-def get_api_key() -> str:
-    load_env_file(Path.cwd() / ".env")
-    load_env_file(Path(__file__).resolve().with_name(".env"))
-    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    if not api_key:
-        raise ConfigError(
-            "Set GEMINI_API_KEY or GOOGLE_API_KEY, or add one of them to a .env file."
-        )
-    return api_key
-
-
 def make_client() -> Any:
     try:
         from google import genai
     except ImportError as exc:
         raise ConfigError(
-            "The google-genai package is not installed. Run: pip install -r requirements.txt"
+            "The google-genai package is not installed. Run: pip install mllm-annotator"
         ) from exc
     return genai.Client(api_key=get_api_key())
 

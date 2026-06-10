@@ -14,10 +14,10 @@ from typing import Any
 
 import customtkinter as ctk
 
-from gemini_annotator import (
+from .config import ConfigError, get_api_key, store_api_key
+from .core import (
     DEFAULT_PROCESS_MODEL,
     DEFAULT_REWRITE_MODEL,
-    ConfigError,
     MediaItem,
     RateLimitReached,
     annotate_item,
@@ -33,7 +33,7 @@ from gemini_annotator import (
     save_state,
     today_key,
 )
-from gemini_embedder import (
+from .embedder import (
     EmbedSkipped,
     append_embedding_jsonl,
     discover_files,
@@ -53,7 +53,7 @@ ctk.set_default_color_theme("blue")
 class AnnotatorApp(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("Gemini Annotator")
+        self.title("mLLM Annotator")
         self.geometry("1280x880")
         self.minsize(1000, 700)
 
@@ -153,7 +153,7 @@ class AnnotatorApp(ctk.CTk):
         header.grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 6))
         header.columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            header, text="Gemini Annotator", font=ctk.CTkFont(size=22, weight="bold")
+            header, text="Annotate", font=ctk.CTkFont(size=22, weight="bold")
         ).grid(row=0, column=0, sticky="w")
         ctk.CTkLabel(
             header,
@@ -397,6 +397,8 @@ class AnnotatorApp(ctk.CTk):
 
     def _embed_start(self) -> None:
         if self.embed_worker_thread and self.embed_worker_thread.is_alive():
+            return
+        if not self._ensure_api_key():
             return
 
         folder_str = self.embed_folder_var.get().strip()
@@ -757,7 +759,7 @@ class AnnotatorApp(ctk.CTk):
         # Action buttons
         actions = ctk.CTkFrame(panel, fg_color="transparent")
         actions.grid(row=6, column=1, columnspan=2, sticky="ew", pady=(6, 14), padx=(0, 12))
-        actions.columnconfigure(3, weight=1)
+        actions.columnconfigure(4, weight=1)
 
         self.preview_button = ctk.CTkButton(
             actions, text="Preview Files", width=120, command=self.preview
@@ -782,8 +784,17 @@ class AnnotatorApp(ctk.CTk):
             command=self.stop,
         )
         self.stop_button.grid(row=0, column=2, padx=(0, 16))
+        self.api_key_button = ctk.CTkButton(
+            actions,
+            text="API Key",
+            width=90,
+            fg_color=("gray70", "gray30"),
+            hover_color=("gray60", "gray25"),
+            command=self._prompt_api_key,
+        )
+        self.api_key_button.grid(row=0, column=3, padx=(0, 16))
         self.progress_bar = ctk.CTkProgressBar(actions, height=14)
-        self.progress_bar.grid(row=0, column=3, sticky="ew")
+        self.progress_bar.grid(row=0, column=4, sticky="ew")
         self.progress_bar.set(0)
 
     def _build_prompt(self, parent: ctk.CTkFrame) -> None:
@@ -1142,6 +1153,8 @@ class AnnotatorApp(ctk.CTk):
     def start(self) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
             return
+        if not self._ensure_api_key():
+            return
         try:
             paths = self._paths(require_instruction=True)
             items = self._load_items(paths)
@@ -1358,6 +1371,69 @@ class AnnotatorApp(ctk.CTk):
         self.start_button.configure(state="normal")
         self.preview_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
+
+    def _ensure_api_key(self) -> bool:
+        """Return True if an API key is available, prompting for one if not."""
+        try:
+            get_api_key()
+            return True
+        except ConfigError:
+            return self._prompt_api_key()
+
+    def _prompt_api_key(self) -> bool:
+        """Modal dialog to enter an API key; stores it in the OS keyring."""
+        win = ctk.CTkToplevel(self)
+        win.title("Gemini API key")
+        win.geometry("460x220")
+        win.transient(self)
+        win.resizable(False, False)
+        result = {"saved": False}
+
+        ctk.CTkLabel(
+            win,
+            text="Enter your Gemini API key.\nIt is stored securely in your OS keyring.",
+            font=ctk.CTkFont(size=13),
+            justify="left",
+        ).pack(padx=18, pady=(18, 8), anchor="w")
+
+        entry = ctk.CTkEntry(win, show="•", width=420)
+        entry.pack(padx=18, pady=4)
+
+        show_var = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            win,
+            text="Show",
+            variable=show_var,
+            command=lambda: entry.configure(show="" if show_var.get() else "•"),
+        ).pack(padx=18, pady=6, anchor="w")
+
+        def save() -> None:
+            key = entry.get().strip()
+            if not key:
+                return
+            try:
+                store_api_key(key)
+            except ConfigError as exc:
+                messagebox.showerror("API key", str(exc), parent=win)
+                return
+            result["saved"] = True
+            win.destroy()
+
+        buttons = ctk.CTkFrame(win, fg_color="transparent")
+        buttons.pack(padx=18, pady=14, fill="x")
+        ctk.CTkButton(buttons, text="Save", width=90, command=save).pack(
+            side="right", padx=(6, 0)
+        )
+        ctk.CTkButton(
+            buttons, text="Cancel", width=90,
+            fg_color="gray50", hover_color="gray40", command=win.destroy,
+        ).pack(side="right")
+
+        entry.bind("<Return>", lambda _e: save())
+        entry.focus_set()
+        win.after(200, win.grab_set)  # grab once the window is viewable
+        win.wait_window()
+        return result["saved"]
 
 
 def main() -> None:

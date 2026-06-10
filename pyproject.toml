@@ -1,27 +1,58 @@
 [project]
-name = "gemini-annotator"
+name = "mllm-annotator"
 version = "0.1.0"
-description = "Resumable Gemini annotator for folders of audio or image files."
+description = "Resumable multimodal-LLM annotator and embedder for folders of audio or image files."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Matteo Boi", email = "matteo.boi@unibe.ch" }]
+keywords = [
+    "gemini",
+    "annotation",
+    "labeling",
+    "multimodal",
+    "audio",
+    "image",
+    "embeddings",
+    "llm",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "google-genai>=1.0.0",
-    "customtkinter>=5.2.0",
-    "umap-learn>=0.5",
-    "matplotlib>=3.8",
-    "numpy>=1.24",
+    "keyring>=24",
 ]
 
+[project.optional-dependencies]
+ui = ["customtkinter>=5.2.0"]
+viz = ["umap-learn>=0.5", "matplotlib>=3.8", "numpy>=1.24"]
+all = ["mllm-annotator[ui,viz]"]
+
+[project.urls]
+Homepage = "https://github.com/BoiMat/mllm-annotator"
+Repository = "https://github.com/BoiMat/mllm-annotator"
+
 [project.scripts]
-gemini-annotator = "gemini_annotator:main"
-gemini-annotator-ui = "gemini_annotator_ui:main"
+mllm-annotator = "mllm_annotator.core:main"
+
+[project.gui-scripts]
+mllm-annotator-ui = "mllm_annotator.ui:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-py-modules = ["gemini_annotator", "gemini_embedder", "gemini_annotator_ui"]
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.uv]
 package = true

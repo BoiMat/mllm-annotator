@@ -25,13 +25,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Workaround: numba (used by pynndescent/umap) fails when the cache path
-# exceeds Windows' 260-char limit. Force a short cache directory.
-os.environ.setdefault("NUMBA_CACHE_DIR", str(Path(tempfile.gettempdir()) / "numba_cache"))
-
-from gemini_annotator import (
+from .config import get_api_key
+from .core import (
     RateLimitReached,
-    get_api_key,
     is_rate_limit_error,
     is_transient_error,
     load_jsonl_by_filename,
@@ -93,7 +89,7 @@ def make_embed_client() -> Any:
         from google import genai
     except ImportError as exc:
         raise RuntimeError(
-            "google-genai is not installed. Run: pip install -r requirements.txt"
+            "google-genai is not installed. Run: pip install mllm-annotator"
         ) from exc
     return genai.Client(api_key=get_api_key())
 
@@ -329,6 +325,11 @@ def visualize_embeddings(
                 coords = np.array([[c["x"], c["y"]] for c in cached], dtype=np.float32)
 
     if coords is None:
+        # numba (via pynndescent/umap) fails when its cache path exceeds
+        # Windows' 260-char limit; force a short cache dir before importing.
+        os.environ.setdefault(
+            "NUMBA_CACHE_DIR", str(Path(tempfile.gettempdir()) / "numba_cache")
+        )
         import umap  # type: ignore[import-untyped]  # only import when needed (slow JIT)
         matrix = np.array([r["embedding"] for r in records], dtype=np.float32)
         reducer = umap.UMAP(n_components=2, random_state=umap_random_state)
