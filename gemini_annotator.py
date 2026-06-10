@@ -329,25 +329,38 @@ def parse_json_response(text: str) -> tuple[dict[str, Any] | None, str | None]:
     return parsed, None
 
 
+def http_status_code(exc: Exception) -> int | None:
+    """Best-effort HTTP status code from a google-genai SDK error."""
+    for attr in ("code", "status_code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int):
+            return value
+    return None
+
+
 def is_rate_limit_error(exc: Exception) -> bool:
+    if http_status_code(exc) == 429:
+        return True
     message = str(exc).lower()
     return any(
         marker in message
         for marker in (
-            "429",
             "resource_exhausted",
             "rate limit",
             "quota",
             "requests per day",
+            "too many requests",
         )
     )
 
 
 def is_transient_error(exc: Exception) -> bool:
+    if http_status_code(exc) in (500, 502, 503, 504):
+        return True
     message = str(exc).lower()
     return any(
         marker in message
-        for marker in ("500", "502", "503", "504", "unavailable", "deadline", "timeout")
+        for marker in ("unavailable", "deadline", "timeout")
     )
 
 
@@ -549,6 +562,25 @@ def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
         handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
+def load_jsonl_by_filename(path: Path) -> dict[str, dict[str, Any]]:
+    """Return {filename -> record} for every valid JSON line in *path*."""
+    if not path.exists():
+        return {}
+    records: dict[str, dict[str, Any]] = {}
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        filename = record.get("filename")
+        if filename:
+            records[str(filename)] = record
+    return records
+
+
 def ensure_rewritten_instruction(
     *,
     args: argparse.Namespace,
@@ -668,21 +700,9 @@ def run(args: argparse.Namespace) -> int:
     if not media_paths:
         raise ConfigError(f"No {args.media_type} files found in {input_folder}.")
 
-    expected_keys = {
-        item_key(path, input_folder, args.recursive)
-        for path in media_paths
-    }
-    labels = load_labels(labels_csv, expected_keys)
-    items = [
-        MediaItem(
-            path=path,
-            key=item_key(path, input_folder, args.recursive),
-            label=labels.get(item_key(path, input_folder, args.recursive))
-            if labels_csv
-            else None,
-        )
-        for path in media_paths
-    ]
+    keyed = [(path, item_key(path, input_folder, args.recursive)) for path in media_paths]
+    labels = load_labels(labels_csv, {key for _, key in keyed})
+    items = [MediaItem(path=path, key=key, label=labels.get(key)) for path, key in keyed]
 
     state = load_state(state_path)
     configure_state(
@@ -714,8 +734,6 @@ def run(args: argparse.Namespace) -> int:
         state=state,
         state_path=state_path,
     )
-    state["rewritten_instruction"] = rewritten_instruction
-    save_state(state_path, state)
 
     date = today_key()
     daily_counts = state.setdefault("daily_counts", {})

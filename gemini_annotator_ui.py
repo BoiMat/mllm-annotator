@@ -15,6 +15,8 @@ from typing import Any
 import customtkinter as ctk
 
 from gemini_annotator import (
+    DEFAULT_PROCESS_MODEL,
+    DEFAULT_REWRITE_MODEL,
     ConfigError,
     MediaItem,
     RateLimitReached,
@@ -23,6 +25,7 @@ from gemini_annotator import (
     configure_state,
     discover_media,
     item_key,
+    load_jsonl_by_filename,
     load_labels,
     load_state,
     make_client,
@@ -37,7 +40,9 @@ from gemini_embedder import (
     embed_file,
     file_key,
     load_embeddings_jsonl,
+    load_labels_lenient,
     make_embed_client,
+    umap_cache_path,
     visualize_embeddings,
 )
 
@@ -365,7 +370,6 @@ class AnnotatorApp(ctk.CTk):
         if not output_file.exists():
             return
         try:
-            from gemini_embedder import load_embeddings_jsonl
             records = load_embeddings_jsonl(output_file)
             if len(records) >= 4:
                 count = len(records)
@@ -440,31 +444,23 @@ class AnnotatorApp(ctk.CTk):
         output_file: Path,
     ) -> None:
         try:
-            from gemini_embedder import (
-                EmbedSkipped,
-                RateLimitReached,
-                append_embedding_jsonl,
-                discover_files,
-                embed_file,
-                file_key,
-                load_embeddings_jsonl,
-                make_embed_client,
-            )
-
             files = discover_files(folder, media_type, recursive)
             if not files:
                 self.embed_event_queue.put(("done", f"No {media_type} files found in {folder}."))
                 return
 
-            # Load labels if CSV provided (optional – mismatch is not fatal here)
+            # Load labels if a CSV is provided (optional, best-effort: unmatched
+            # rows are ignored and unmatched files stay unlabeled).
             labels: dict[str, str] = {}
             if labels_csv:
-                try:
-                    from gemini_annotator import load_labels
-                    keys = {file_key(p, folder, recursive) for p in files}
-                    labels = load_labels(labels_csv, keys)
-                except Exception as exc:
-                    self.embed_event_queue.put(("log", f"Warning: labels CSV issue: {exc}"))
+                keys = {file_key(p, folder, recursive) for p in files}
+                labels = load_labels_lenient(labels_csv, keys)
+                if len(labels) < len(keys):
+                    self.embed_event_queue.put((
+                        "log",
+                        f"Labels CSV matched {len(labels)}/{len(keys)} file(s); "
+                        "unmatched files will be unlabeled.",
+                    ))
 
             already_done = load_embeddings_jsonl(output_file)
             pending = [p for p in files if file_key(p, folder, recursive) not in already_done]
@@ -536,8 +532,6 @@ class AnnotatorApp(ctk.CTk):
     def _embed_visualize_worker(self, output_file: Path) -> None:
         """Run UMAP in background thread and post result to event queue."""
         try:
-            from gemini_embedder import load_embeddings_jsonl, umap_cache_path, visualize_embeddings
-
             records = list(load_embeddings_jsonl(output_file).values())
             if len(records) < 4:
                 self.embed_event_queue.put(("log", "Need at least 4 embedded files to run UMAP."))
@@ -814,6 +808,11 @@ class AnnotatorApp(ctk.CTk):
         yscroll.grid(row=0, column=1, sticky="ns")
         xscroll.grid(row=1, column=0, sticky="ew")
         self.tree.bind("<<TreeviewSelect>>", self._show_selected_details)
+        # Keep wheel scrolling inside the table instead of bubbling up to the
+        # surrounding CTkScrollableFrame (Windows/macOS use <MouseWheel>; Linux
+        # uses <Button-4>/<Button-5>).
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.tree.bind(sequence, self._on_tree_scroll)
 
     def _build_log(self, parent: ctk.CTkFrame) -> None:
         panel = ctk.CTkFrame(parent, corner_radius=10)
@@ -857,14 +856,15 @@ class AnnotatorApp(ctk.CTk):
         if path:
             self.state_file_var.set(path)
 
-    def _set_default_run_paths(self, folder: Path) -> None:
+    def _set_default_run_paths(self, folder: Path, *, load_from_state: bool = True) -> None:
         slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", folder.name).strip("_") or "run"
         runs_dir = Path.cwd() / "runs"
         if not self.output_file_var.get().strip():
             self.output_file_var.set(str(runs_dir / f"{slug}_results.jsonl"))
         if not self.state_file_var.get().strip():
             self.state_file_var.set(str(runs_dir / f"{slug}_state.json"))
-        self._load_instruction_from_state()
+        if load_from_state:
+            self._load_instruction_from_state()
 
     def _load_instruction_from_state(self) -> None:
         """Load settings from state file if it exists (previous run for this folder)."""
@@ -922,7 +922,7 @@ class AnnotatorApp(ctk.CTk):
     def _paths(self, *, require_instruction: bool) -> dict[str, Any]:
         input_folder = Path(self.input_folder_var.get().strip()).expanduser()
         if not self.output_file_var.get().strip():
-            self._set_default_run_paths(input_folder)
+            self._set_default_run_paths(input_folder, load_from_state=False)
         labels_text = self.labels_csv_var.get().strip()
         instruction = self._instruction()
 
@@ -973,37 +973,18 @@ class AnnotatorApp(ctk.CTk):
             raise ConfigError(
                 f"No {paths['media_type']} files found in {paths['input_folder']}."
             )
-        expected_keys = {
-            item_key(path, paths["input_folder"], paths["recursive"])
+        keyed = [
+            (path, item_key(path, paths["input_folder"], paths["recursive"]))
             for path in media_paths
-        }
-        labels = load_labels(paths["labels_csv"], expected_keys)
+        ]
+        labels = load_labels(paths["labels_csv"], {key for _, key in keyed})
         return [
-            MediaItem(
-                path=path,
-                key=item_key(path, paths["input_folder"], paths["recursive"]),
-                label=labels.get(item_key(path, paths["input_folder"], paths["recursive"]))
-                if paths["labels_csv"]
-                else None,
-            )
-            for path in media_paths
+            MediaItem(path=path, key=key, label=labels.get(key))
+            for path, key in keyed
         ]
 
     def _load_results(self, output_file: Path) -> dict[str, dict[str, Any]]:
-        if not output_file.exists():
-            return {}
-        results: dict[str, dict[str, Any]] = {}
-        for line in output_file.read_text(encoding="utf-8-sig").splitlines():
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            filename = row.get("filename")
-            if filename:
-                results[str(filename)] = row
-        return results
+        return load_jsonl_by_filename(output_file)
 
     def preview(self) -> None:
         try:
@@ -1053,6 +1034,22 @@ class AnnotatorApp(ctk.CTk):
                 "response": response,
                 "parse_error": parse_error,
             }
+
+    def _on_tree_scroll(self, event: tk.Event) -> str:
+        """Scroll only the Results table, not the surrounding scrollable frame.
+
+        CTkScrollableFrame binds the mouse wheel via ``bind_all`` (the "all"
+        bindtag, dispatched last), so returning "break" here cancels that outer
+        handler while the cursor is over the table.
+        """
+        if event.num == 4:        # Linux wheel up
+            delta = -1
+        elif event.num == 5:      # Linux wheel down
+            delta = 1
+        else:                     # Windows / macOS
+            delta = -1 if event.delta > 0 else 1
+        self.tree.yview_scroll(delta, "units")
+        return "break"
 
     def _show_selected_details(self, _event: object | None = None) -> None:
         selected = self.tree.selection()
@@ -1130,8 +1127,8 @@ class AnnotatorApp(ctk.CTk):
                 media_type=paths["media_type"],
                 raw_instruction=paths["instruction"],
                 labels_csv=paths["labels_csv"],
-                process_model="gemini-3.1-flash-lite",
-                rewrite_model="gemini-3.5-flash",
+                process_model=DEFAULT_PROCESS_MODEL,
+                rewrite_model=DEFAULT_REWRITE_MODEL,
                 state_path=paths["state_file"],
             )
 
@@ -1182,7 +1179,7 @@ class AnnotatorApp(ctk.CTk):
                         item=item,
                         media_type=paths["media_type"],
                         rewritten_instruction=rewritten,
-                        process_model="gemini-3.1-flash-lite",
+                        process_model=DEFAULT_PROCESS_MODEL,
                         max_retries=3,
                         base_sleep_seconds=5.0,
                         keep_uploaded_files=False,
@@ -1240,25 +1237,29 @@ class AnnotatorApp(ctk.CTk):
                 f"{used_today}/{paths['rewrite_daily_limit']}."
             )
 
-        self.event_queue.put(("status", "Rewriting prompt with gemini-3.5-flash..."))
+        self.event_queue.put(("status", f"Rewriting prompt with {DEFAULT_REWRITE_MODEL}..."))
         try:
             rewritten = rewrite_instruction(
                 client,
                 raw_instruction=paths["instruction"],
-                rewrite_model="gemini-3.5-flash",
+                rewrite_model=DEFAULT_REWRITE_MODEL,
                 max_retries=3,
                 base_sleep_seconds=5.0,
             )
         except Exception as exc:  # noqa: BLE001 - fallback to lighter model.
             self.event_queue.put((
                 "log",
-                f"gemini-3.5-flash failed: {exc}. Falling back to gemini-3.1-flash-lite...",
+                f"{DEFAULT_REWRITE_MODEL} failed: {exc}. "
+                f"Falling back to {DEFAULT_PROCESS_MODEL}...",
             ))
-            self.event_queue.put(("status", "Falling back to gemini-3.1-flash-lite for rewrite..."))
+            self.event_queue.put((
+                "status",
+                f"Falling back to {DEFAULT_PROCESS_MODEL} for rewrite...",
+            ))
             rewritten = rewrite_instruction(
                 client,
                 raw_instruction=paths["instruction"],
-                rewrite_model="gemini-3.1-flash-lite",
+                rewrite_model=DEFAULT_PROCESS_MODEL,
                 max_retries=3,
                 base_sleep_seconds=5.0,
             )

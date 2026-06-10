@@ -9,13 +9,13 @@ Each JSONL record::
 
     {"filename": "relative/path.wav", "label": "cough", "embedding": [...]}
 
-Use ``visualize_embeddings()`` to project the saved embeddings to 3-D via
+Use ``visualize_embeddings()`` to project the saved embeddings to 2-D via
 UMAP and get back a matplotlib Figure for display.
 """
 
 from __future__ import annotations
 
-import base64
+import csv
 import json
 import os
 import subprocess
@@ -34,7 +34,7 @@ from gemini_annotator import (
     get_api_key,
     is_rate_limit_error,
     is_transient_error,
-    load_labels,
+    load_jsonl_by_filename,
 )
 
 # ── Constants ─────────────────────────────────────────────────────────────────
@@ -176,6 +176,14 @@ def embed_file(
     tmp_path: Path | None = None
 
     try:
+        # ── Guard: audio too long (check before any conversion work) ─────────
+        if suffix in ALL_AUDIO_EXTENSIONS:
+            duration = audio_duration_seconds(path)
+            if duration is not None and duration > MAX_AUDIO_SECONDS:
+                raise EmbedSkipped(
+                    f"{path.name} is {duration:.0f}s (limit {MAX_AUDIO_SECONDS}s); skipping."
+                )
+
         # ── Convert unsupported audio formats ────────────────────────────────
         if suffix not in EMBEDDABLE_AUDIO_EXTENSIONS and suffix in ALL_AUDIO_EXTENSIONS:
             if not ffmpeg_available():
@@ -185,16 +193,7 @@ def embed_file(
         else:
             actual_path, mime = path, _MIME_TYPES.get(suffix, "application/octet-stream")
 
-        # ── Guard: audio too long ────────────────────────────────────────────
-        if suffix in ALL_AUDIO_EXTENSIONS:
-            duration = audio_duration_seconds(actual_path)
-            if duration is not None and duration > MAX_AUDIO_SECONDS:
-                raise EmbedSkipped(
-                    f"{path.name} is {duration:.0f}s (limit {MAX_AUDIO_SECONDS}s); skipping."
-                )
-
         raw_bytes = actual_path.read_bytes()
-        b64 = base64.b64encode(raw_bytes).decode("ascii")
         part = genai_types.Part.from_bytes(data=raw_bytes, mime_type=mime)
 
         attempt = 0
@@ -229,21 +228,29 @@ def embed_file(
 
 def load_embeddings_jsonl(path: Path) -> dict[str, dict[str, Any]]:
     """Return {filename → record} for every line in *path*."""
-    if not path.exists():
+    return load_jsonl_by_filename(path)
+
+
+def load_labels_lenient(labels_csv: Path, keys: set[str]) -> dict[str, str]:
+    """Best-effort label loader for embeddings.
+
+    Reads a ``filename,label`` CSV and returns labels only for filenames that
+    match a discovered file. Unlike :func:`gemini_annotator.load_labels`, an
+    imperfect CSV is not fatal: unmatched rows are ignored and files without a
+    row simply stay unlabeled.
+    """
+    if not labels_csv.exists() or not labels_csv.is_file():
         return {}
-    records: dict[str, dict[str, Any]] = {}
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        key = rec.get("filename")
-        if key:
-            records[str(key)] = rec
-    return records
+    labels: dict[str, str] = {}
+    with labels_csv.open("r", newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        if {"filename", "label"} - set(reader.fieldnames or []):
+            return {}
+        for row in reader:
+            filename = (row.get("filename") or "").strip()
+            if filename in keys:
+                labels[filename] = row.get("label") or ""
+    return labels
 
 
 def append_embedding_jsonl(path: Path, record: dict[str, Any]) -> None:
