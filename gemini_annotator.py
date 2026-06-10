@@ -1,0 +1,797 @@
+#!/usr/bin/env python3
+"""Resumable Gemini media annotator for image/audio folders."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+
+DEFAULT_PROCESS_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_REWRITE_MODEL = "gemini-3.5-flash"
+
+IMAGE_EXTENSIONS = {
+    ".bmp",
+    ".gif",
+    ".heic",
+    ".heif",
+    ".jpeg",
+    ".jpg",
+    ".png",
+    ".tif",
+    ".tiff",
+    ".webp",
+}
+
+AUDIO_EXTENSIONS = {
+    ".aac",
+    ".aif",
+    ".aiff",
+    ".flac",
+    ".m4a",
+    ".mp3",
+    ".oga",
+    ".ogg",
+    ".opus",
+    ".wav",
+    ".webm",
+}
+
+RESULT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "annotation": {
+            "type": "string",
+            "description": (
+                "If a CSV label is provided, use exactly 'matches', "
+                "'does_not_match', or 'unclear'. If no CSV label is provided, "
+                "use the requested caption, label, classification, or answer."
+            ),
+        },
+        "label_status": {
+            "type": "string",
+            "enum": ["not_provided", "matches", "does_not_match", "unclear"],
+            "description": "Relationship between the optional CSV label and the media.",
+        },
+        "corrected_label": {
+            "type": "string",
+            "description": (
+                "Corrected label/transcription only when label_status is "
+                "'does_not_match'; otherwise an empty string."
+            ),
+        },
+        "confidence": {
+            "type": "number",
+            "description": "Confidence from 0.0 to 1.0.",
+        },
+        "notes": {
+            "type": "string",
+            "description": "Short explanation, evidence, caveats, or uncertainty.",
+        },
+    },
+    "required": ["annotation", "label_status", "corrected_label", "confidence", "notes"],
+}
+
+
+@dataclass(frozen=True)
+class MediaItem:
+    path: Path
+    key: str
+    label: str | None
+
+
+class ConfigError(Exception):
+    """Raised when user-provided inputs are inconsistent."""
+
+
+class RateLimitReached(Exception):
+    """Raised when a Gemini request hits a quota/rate limit."""
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def today_key() -> str:
+    return datetime.now().astimezone().date().isoformat()
+
+
+def instruction_hash(instruction: str) -> str:
+    return hashlib.sha256(instruction.encode("utf-8")).hexdigest()
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_suffix(path.suffix + ".tmp")
+    temp_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    temp_path.replace(path)
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {
+            "version": 1,
+            "created_at": now_iso(),
+            "updated_at": now_iso(),
+            "processed": {},
+            "daily_counts": {},
+            "rewrite_daily_counts": {},
+        }
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_state(path: Path, state: dict[str, Any]) -> None:
+    state["updated_at"] = now_iso()
+    atomic_write_json(path, state)
+
+
+def load_env_file(path: Path) -> None:
+    if not path.exists() or not path.is_file():
+        return
+
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            os.environ.setdefault(key, value)
+
+
+def get_api_key() -> str:
+    load_env_file(Path.cwd() / ".env")
+    load_env_file(Path(__file__).resolve().with_name(".env"))
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if not api_key:
+        raise ConfigError(
+            "Set GEMINI_API_KEY or GOOGLE_API_KEY, or add one of them to a .env file."
+        )
+    return api_key
+
+
+def make_client() -> Any:
+    try:
+        from google import genai
+    except ImportError as exc:
+        raise ConfigError(
+            "The google-genai package is not installed. Run: pip install -r requirements.txt"
+        ) from exc
+    return genai.Client(api_key=get_api_key())
+
+
+def media_extensions(media_type: str) -> set[str]:
+    if media_type == "image":
+        return IMAGE_EXTENSIONS
+    if media_type == "audio":
+        return AUDIO_EXTENSIONS
+    raise ConfigError(f"Unsupported media type: {media_type}")
+
+
+def discover_media(input_folder: Path, media_type: str, recursive: bool) -> list[Path]:
+    if not input_folder.exists() or not input_folder.is_dir():
+        raise ConfigError(f"Input folder does not exist or is not a folder: {input_folder}")
+
+    extensions = media_extensions(media_type)
+    iterator = input_folder.rglob("*") if recursive else input_folder.iterdir()
+    files = [
+        path
+        for path in iterator
+        if path.is_file() and path.suffix.lower() in extensions
+    ]
+    return sorted(files, key=lambda path: str(path.relative_to(input_folder)).lower())
+
+
+def item_key(path: Path, input_folder: Path, recursive: bool) -> str:
+    if recursive:
+        return path.relative_to(input_folder).as_posix()
+    return path.name
+
+
+def load_labels(labels_csv: Path | None, expected_keys: set[str]) -> dict[str, str]:
+    if labels_csv is None:
+        return {}
+    if not labels_csv.exists() or not labels_csv.is_file():
+        raise ConfigError(f"Labels CSV does not exist: {labels_csv}")
+
+    labels: dict[str, str] = {}
+    with labels_csv.open("r", newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = set(reader.fieldnames or [])
+        missing_columns = {"filename", "label"} - fieldnames
+        if missing_columns:
+            missing = ", ".join(sorted(missing_columns))
+            raise ConfigError(f"Labels CSV is missing required column(s): {missing}")
+
+        for line_number, row in enumerate(reader, start=2):
+            filename = (row.get("filename") or "").strip()
+            if not filename:
+                raise ConfigError(f"Labels CSV has an empty filename at line {line_number}.")
+            if filename in labels:
+                raise ConfigError(f"Labels CSV has duplicate filename: {filename}")
+            labels[filename] = row.get("label") or ""
+
+    missing_labels = sorted(expected_keys - set(labels))
+    extra_labels = sorted(set(labels) - expected_keys)
+    if missing_labels or extra_labels:
+        details: list[str] = []
+        if missing_labels:
+            details.append(
+                "missing label rows for: " + ", ".join(missing_labels[:10])
+            )
+        if extra_labels:
+            details.append(
+                "CSV rows without matching media files: " + ", ".join(extra_labels[:10])
+            )
+        if len(missing_labels) > 10 or len(extra_labels) > 10:
+            details.append("only the first 10 mismatches are shown")
+        raise ConfigError("Labels CSV must contain exactly one row per media file; " + "; ".join(details))
+
+    return labels
+
+
+def configure_state(
+    state: dict[str, Any],
+    *,
+    input_folder: Path,
+    media_type: str,
+    raw_instruction: str,
+    labels_csv: Path | None,
+    process_model: str,
+    rewrite_model: str,
+    state_path: Path,
+) -> None:
+    current_hash = instruction_hash(raw_instruction)
+    saved_hash = state.get("instruction_hash")
+    saved_folder = state.get("input_folder")
+    saved_media_type = state.get("media_type")
+    saved_labels_csv = state.get("labels_csv")
+
+    labels_csv_value = str(labels_csv.resolve()) if labels_csv else None
+    if state_path.exists():
+        mismatches = []
+        if saved_hash and saved_hash != current_hash:
+            mismatches.append("instruction")
+        if saved_folder and saved_folder != str(input_folder.resolve()):
+            mismatches.append("input folder")
+        if saved_media_type and saved_media_type != media_type:
+            mismatches.append("media type")
+        if saved_labels_csv != labels_csv_value:
+            mismatches.append("labels CSV")
+        if mismatches:
+            joined = ", ".join(mismatches)
+            raise ConfigError(
+                f"Existing state file belongs to a different run ({joined}). "
+                f"Use a different --state-file or remove {state_path}."
+            )
+
+    state.update(
+        {
+            "input_folder": str(input_folder.resolve()),
+            "media_type": media_type,
+            "instruction_hash": current_hash,
+            "raw_instruction": raw_instruction,
+            "labels_csv": labels_csv_value,
+            "process_model": process_model,
+            "rewrite_model": rewrite_model,
+        }
+    )
+
+
+def response_text(response: Any) -> str:
+    text = getattr(response, "text", None)
+    if text is not None:
+        return str(text)
+    return str(response)
+
+
+def usage_metadata(response: Any) -> dict[str, Any] | None:
+    metadata = getattr(response, "usage_metadata", None)
+    if metadata is None:
+        return None
+    if hasattr(metadata, "model_dump"):
+        return metadata.model_dump(mode="json")
+    if hasattr(metadata, "to_json_dict"):
+        return metadata.to_json_dict()
+    if isinstance(metadata, dict):
+        return metadata
+    return json.loads(json.dumps(metadata, default=str))
+
+
+def parse_json_response(text: str) -> tuple[dict[str, Any] | None, str | None]:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].startswith("```"):
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        return None, str(exc)
+    if not isinstance(parsed, dict):
+        return None, "Gemini returned valid JSON, but not a JSON object."
+    return parsed, None
+
+
+def is_rate_limit_error(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return any(
+        marker in message
+        for marker in (
+            "429",
+            "resource_exhausted",
+            "rate limit",
+            "quota",
+            "requests per day",
+        )
+    )
+
+
+def is_transient_error(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return any(
+        marker in message
+        for marker in ("500", "502", "503", "504", "unavailable", "deadline", "timeout")
+    )
+
+
+def generate_with_retries(
+    call,
+    *,
+    max_retries: int,
+    base_sleep_seconds: float,
+) -> Any:
+    attempt = 0
+    while True:
+        try:
+            return call()
+        except Exception as exc:  # noqa: BLE001 - SDK exception classes vary by version.
+            if is_rate_limit_error(exc):
+                raise RateLimitReached(str(exc)) from exc
+            if attempt >= max_retries or not is_transient_error(exc):
+                raise
+            sleep_seconds = base_sleep_seconds * (2**attempt)
+            print(
+                f"Transient Gemini error; retrying in {sleep_seconds:.1f}s "
+                f"({attempt + 1}/{max_retries}).",
+                file=sys.stderr,
+            )
+            time.sleep(sleep_seconds)
+            attempt += 1
+
+
+def rewrite_instruction(
+    client: Any,
+    *,
+    raw_instruction: str,
+    rewrite_model: str,
+    max_retries: int,
+    base_sleep_seconds: float,
+) -> str:
+    prompt = f"""
+Rewrite the user's media annotation instruction into a clear, specific prompt for an
+automatic data labeling system.
+
+Keep the user's intent, domain details, language names, and constraints. Do not add
+new labels or requirements that the user did not ask for. The prompt will be used
+with exactly one media file at a time and may include one optional CSV label or
+transcription for that file.
+
+Do not include any output format, JSON schema, bullets describing fields, or
+instructions about how the final answer should be formatted. The application will
+add its own structured output instructions separately.
+
+Return only the rewritten instruction text.
+
+User instruction:
+{raw_instruction}
+""".strip()
+
+    response = generate_with_retries(
+        lambda: client.models.generate_content(model=rewrite_model, contents=prompt),
+        max_retries=max_retries,
+        base_sleep_seconds=base_sleep_seconds,
+    )
+    rewritten = response_text(response).strip()
+    if not rewritten:
+        raise RuntimeError("Prompt rewrite returned an empty response.")
+    return rewritten
+
+
+def output_prompt(
+    *,
+    rewritten_instruction: str,
+    media_type: str,
+    filename: str,
+    label: str | None,
+) -> str:
+    if label is None:
+        label_block = """
+No CSV label/transcription was provided for this file.
+
+Output rules:
+- label_status must be "not_provided".
+- annotation should contain the requested caption, classification, label, or answer.
+- corrected_label must be an empty string.
+""".strip()
+    else:
+        label_block = f"""
+CSV label/transcription for this file:
+{label}
+
+Output rules:
+- Treat this as a validation task for the CSV label/transcription.
+- label_status must be exactly one of "matches", "does_not_match", or "unclear".
+- annotation must repeat that same verdict exactly.
+- Use "matches" only when the CSV label/transcription is fully supported by the media.
+- Use "does_not_match" when the CSV label/transcription is wrong, incomplete, or assigned
+  to the wrong speaker/content.
+- Use "unclear" only when the media is not good enough to decide.
+- corrected_label must be the corrected label/transcription only for "does_not_match";
+  otherwise it must be an empty string.
+""".strip()
+
+    return f"""
+You are processing one {media_type} file for a resumable dataset annotation job.
+
+File name:
+{filename}
+
+Task instruction:
+{rewritten_instruction}
+
+If the task instruction contains its own output-format requirements, ignore them.
+The JSON schema and output rules below are the only output contract.
+
+{label_block}
+
+Return JSON that matches the requested schema:
+- annotation: for CSV validation, exactly repeat label_status; without CSV labels,
+  write the requested caption, classification, label, or answer.
+- label_status: use "not_provided" if no CSV label was provided; otherwise use exactly
+  "matches", "does_not_match", or "unclear".
+- corrected_label: if the CSV label/transcription is wrong, write the corrected
+  version here; otherwise use an empty string.
+- confidence: a number from 0.0 to 1.0.
+- notes: concise evidence, caveats, or uncertainty.
+""".strip()
+
+
+def upload_file(client: Any, path: Path) -> Any:
+    return client.files.upload(file=str(path))
+
+
+def delete_uploaded_file(client: Any, uploaded_file: Any) -> None:
+    file_name = getattr(uploaded_file, "name", None)
+    if not file_name:
+        return
+    try:
+        client.files.delete(name=file_name)
+    except Exception as exc:  # noqa: BLE001 - cleanup should not fail the run.
+        print(f"Warning: could not delete uploaded file {file_name}: {exc}", file=sys.stderr)
+
+
+def annotate_item(
+    client: Any,
+    *,
+    item: MediaItem,
+    media_type: str,
+    rewritten_instruction: str,
+    process_model: str,
+    max_retries: int,
+    base_sleep_seconds: float,
+    keep_uploaded_files: bool,
+) -> dict[str, Any]:
+    uploaded_file = generate_with_retries(
+        lambda: upload_file(client, item.path),
+        max_retries=max_retries,
+        base_sleep_seconds=base_sleep_seconds,
+    )
+    raw_text = ""
+    try:
+        prompt = output_prompt(
+            rewritten_instruction=rewritten_instruction,
+            media_type=media_type,
+            filename=item.key,
+            label=item.label,
+        )
+        config = {
+            "response_mime_type": "application/json",
+            "response_schema": RESULT_SCHEMA,
+        }
+        response = generate_with_retries(
+            lambda: client.models.generate_content(
+                model=process_model,
+                contents=[uploaded_file, prompt],
+                config=config,
+            ),
+            max_retries=max_retries,
+            base_sleep_seconds=base_sleep_seconds,
+        )
+        raw_text = response_text(response)
+        parsed, parse_error = parse_json_response(raw_text)
+        return {
+            "filename": item.key,
+            "source_path": str(item.path.resolve()),
+            "media_type": media_type,
+            "label": item.label,
+            "model": process_model,
+            "processed_at": now_iso(),
+            "response": parsed,
+            "response_text": raw_text,
+            "parse_error": parse_error,
+            "usage_metadata": usage_metadata(response),
+        }
+    finally:
+        if not keep_uploaded_files:
+            delete_uploaded_file(client, uploaded_file)
+
+
+def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def ensure_rewritten_instruction(
+    *,
+    args: argparse.Namespace,
+    client: Any,
+    state: dict[str, Any],
+    state_path: Path,
+) -> str:
+    saved = state.get("rewritten_instruction")
+    if saved:
+        return str(saved)
+
+    if args.no_rewrite:
+        state["rewritten_instruction"] = args.instruction
+        state["rewrite_skipped"] = True
+        save_state(state_path, state)
+        return args.instruction
+
+    date = today_key()
+    rewrite_counts = state.setdefault("rewrite_daily_counts", {})
+    used_today = int(rewrite_counts.get(date, 0))
+    if used_today >= args.rewrite_daily_limit:
+        raise ConfigError(
+            f"Rewrite daily limit reached for {date}: {used_today}/{args.rewrite_daily_limit}. "
+            "Run again tomorrow or pass --no-rewrite to use the raw instruction."
+        )
+
+    print(f"Rewriting instruction with {args.rewrite_model}...")
+    rewritten = rewrite_instruction(
+        client,
+        raw_instruction=args.instruction,
+        rewrite_model=args.rewrite_model,
+        max_retries=args.max_retries,
+        base_sleep_seconds=args.retry_sleep,
+    )
+    rewrite_counts[date] = used_today + 1
+    state["rewritten_instruction"] = rewritten
+    state["rewrite_skipped"] = False
+    save_state(state_path, state)
+    return rewritten
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Resumable Gemini annotator for folders of audio or image files."
+    )
+    parser.add_argument("--input-folder", required=True, type=Path)
+    parser.add_argument("--media-type", required=True, choices=["audio", "image"])
+    parser.add_argument("--instruction", required=True)
+    parser.add_argument(
+        "--labels-csv",
+        type=Path,
+        help="Optional CSV with exactly two required columns: filename,label.",
+    )
+    parser.add_argument(
+        "--output-file",
+        type=Path,
+        default=Path("runs/results.jsonl"),
+        help="JSONL file where one result is appended per processed media file.",
+    )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=Path("runs/state.json"),
+        help="JSON state file used to resume processing across days.",
+    )
+    parser.add_argument("--process-model", default=DEFAULT_PROCESS_MODEL)
+    parser.add_argument("--rewrite-model", default=DEFAULT_REWRITE_MODEL)
+    parser.add_argument(
+        "--daily-limit",
+        type=int,
+        default=500,
+        help="Maximum number of processing requests to make per local day.",
+    )
+    parser.add_argument(
+        "--rewrite-daily-limit",
+        type=int,
+        default=20,
+        help="Maximum number of prompt rewrite requests to make per local day.",
+    )
+    parser.add_argument(
+        "--recursive",
+        action="store_true",
+        help="Scan media files recursively. CSV filenames must then be relative paths.",
+    )
+    parser.add_argument(
+        "--no-rewrite",
+        action="store_true",
+        help="Use the instruction as-is instead of rewriting it with Gemini.",
+    )
+    parser.add_argument(
+        "--keep-uploaded-files",
+        action="store_true",
+        help="Do not delete files uploaded to Gemini after each request.",
+    )
+    parser.add_argument("--max-retries", type=int, default=3)
+    parser.add_argument("--retry-sleep", type=float, default=5.0)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate inputs and show the planned run without calling Gemini.",
+    )
+    return parser
+
+
+def run(args: argparse.Namespace) -> int:
+    input_folder = args.input_folder.resolve()
+    state_path = args.state_file.resolve()
+    output_path = args.output_file.resolve()
+    labels_csv = args.labels_csv.resolve() if args.labels_csv else None
+
+    if args.daily_limit < 1:
+        raise ConfigError("--daily-limit must be at least 1.")
+    if args.rewrite_daily_limit < 0:
+        raise ConfigError("--rewrite-daily-limit cannot be negative.")
+
+    media_paths = discover_media(input_folder, args.media_type, args.recursive)
+    if not media_paths:
+        raise ConfigError(f"No {args.media_type} files found in {input_folder}.")
+
+    expected_keys = {
+        item_key(path, input_folder, args.recursive)
+        for path in media_paths
+    }
+    labels = load_labels(labels_csv, expected_keys)
+    items = [
+        MediaItem(
+            path=path,
+            key=item_key(path, input_folder, args.recursive),
+            label=labels.get(item_key(path, input_folder, args.recursive))
+            if labels_csv
+            else None,
+        )
+        for path in media_paths
+    ]
+
+    state = load_state(state_path)
+    configure_state(
+        state,
+        input_folder=input_folder,
+        media_type=args.media_type,
+        raw_instruction=args.instruction,
+        labels_csv=labels_csv,
+        process_model=args.process_model,
+        rewrite_model=args.rewrite_model,
+        state_path=state_path,
+    )
+    processed = state.setdefault("processed", {})
+    pending = [item for item in items if item.key not in processed]
+
+    print(f"Found {len(items)} {args.media_type} file(s).")
+    print(f"Already processed: {len(items) - len(pending)}. Pending: {len(pending)}.")
+    if labels_csv:
+        print(f"Loaded labels for all {len(labels)} file(s).")
+
+    if args.dry_run:
+        print("Dry run complete; no Gemini requests were made.")
+        return 0
+
+    client = make_client()
+    rewritten_instruction = ensure_rewritten_instruction(
+        args=args,
+        client=client,
+        state=state,
+        state_path=state_path,
+    )
+    state["rewritten_instruction"] = rewritten_instruction
+    save_state(state_path, state)
+
+    date = today_key()
+    daily_counts = state.setdefault("daily_counts", {})
+    processed_today = int(daily_counts.get(date, 0))
+    remaining_today = args.daily_limit - processed_today
+    if remaining_today <= 0:
+        print(
+            f"Daily processing limit already reached for {date}: "
+            f"{processed_today}/{args.daily_limit}. Run again tomorrow."
+        )
+        return 0
+
+    run_pending = pending[:remaining_today]
+    if not run_pending:
+        print("Nothing to process.")
+        return 0
+
+    print(
+        f"Processing up to {len(run_pending)} file(s) today "
+        f"with {args.process_model}."
+    )
+
+    for index, item in enumerate(run_pending, start=1):
+        print(f"[{index}/{len(run_pending)}] {item.key}")
+        try:
+            result = annotate_item(
+                client,
+                item=item,
+                media_type=args.media_type,
+                rewritten_instruction=rewritten_instruction,
+                process_model=args.process_model,
+                max_retries=args.max_retries,
+                base_sleep_seconds=args.retry_sleep,
+                keep_uploaded_files=args.keep_uploaded_files,
+            )
+        except RateLimitReached as exc:
+            save_state(state_path, state)
+            print(
+                "Gemini reported a rate/quota limit. State was saved; "
+                "run the same command again later or tomorrow to resume.",
+                file=sys.stderr,
+            )
+            print(str(exc), file=sys.stderr)
+            return 0
+
+        append_jsonl(output_path, result)
+        processed[item.key] = {
+            "processed_at": result["processed_at"],
+            "output_file": str(output_path),
+            "parse_error": result["parse_error"],
+        }
+        daily_counts[date] = int(daily_counts.get(date, 0)) + 1
+        save_state(state_path, state)
+
+    remaining = len(items) - len(processed)
+    if remaining:
+        print(f"Stopped after today's limit or pending slice. Remaining files: {remaining}.")
+    else:
+        print("All files processed.")
+    print(f"Results: {output_path}")
+    print(f"State: {state_path}")
+    return 0
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return run(args)
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

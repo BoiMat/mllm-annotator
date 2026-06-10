@@ -1,0 +1,24 @@
+[project]
+name = "gemini-annotator"
+version = "0.1.0"
+description = "Resumable Gemini annotator for folders of audio or image files."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "google-genai>=1.0.0",
+    "customtkinter>=5.2.0",
+]
+
+[project.scripts]
+gemini-annotator = "gemini_annotator:main"
+gemini-annotator-ui = "gemini_annotator_ui:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["gemini_annotator", "gemini_annotator_ui"]
+
+[tool.uv]
+package = true
