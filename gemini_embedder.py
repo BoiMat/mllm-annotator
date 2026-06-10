@@ -306,11 +306,14 @@ def visualize_embeddings(
     If *cache_path* is provided and a valid cache exists with the same number
     of points, the cached coordinates are reused (no UMAP recomputation).
     New coordinates are saved to *cache_path* after computation.
+
+    The returned figure carries a ``_hover_artists`` attribute: a list of
+    ``(PathCollection, [filename, ...])`` pairs, so a GUI can map a hovered
+    point back to its source file.
     """
     import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
     import numpy as np
+    from matplotlib.figure import Figure
 
     filenames = [r.get("filename", "") for r in records]
     labels = [r.get("label") or "" for r in records]
@@ -334,22 +337,26 @@ def visualize_embeddings(
             save_umap_coords(cache_path, records, coords)
 
     unique_labels = sorted(set(labels))
-    cmap = plt.colormaps.get_cmap("tab20")
+    cmap = matplotlib.colormaps["tab20"]
     color_map = {lbl: cmap(i / max(len(unique_labels) - 1, 1)) for i, lbl in enumerate(unique_labels)}
 
-    fig, ax = plt.subplots(figsize=(9, 7))
+    # Build the figure without pyplot so it is not tracked in global state
+    # (no leak across repeated visualizations, and safe to build off-thread).
+    fig = Figure(figsize=(9, 7), layout="tight")
+    ax = fig.add_subplot(111)
 
+    hover_artists: list[tuple[Any, list[str]]] = []
     for lbl in unique_labels:
         mask = [i for i, l in enumerate(labels) if l == lbl]
-        xs = coords[mask, 0]
-        ys = coords[mask, 1]
-        ax.scatter(
-            xs, ys,
+        scatter = ax.scatter(
+            coords[mask, 0],
+            coords[mask, 1],
             s=22,
             color=color_map[lbl],
             label=lbl if lbl else "(no label)",
             alpha=0.85,
         )
+        hover_artists.append((scatter, [filenames[i] for i in mask]))
 
     ax.set_xlabel("UMAP-1")
     ax.set_ylabel("UMAP-2")
@@ -363,5 +370,5 @@ def visualize_embeddings(
             framealpha=0.6,
         )
 
-    fig.tight_layout()
+    fig._hover_artists = hover_artists  # type: ignore[attr-defined]
     return fig

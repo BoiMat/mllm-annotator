@@ -74,6 +74,7 @@ class AnnotatorApp(ctk.CTk):
         self.embed_stop_event = threading.Event()
         self.embed_event_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._embed_canvas_widget: Any = None  # matplotlib FigureCanvasTkAgg
+        self._embed_toolbar: Any = None  # matplotlib NavigationToolbar2Tk
 
         self.input_folder_var = tk.StringVar()
         self.labels_csv_var = tk.StringVar()
@@ -295,7 +296,8 @@ class AnnotatorApp(ctk.CTk):
         self.embed_plot_frame = ctk.CTkFrame(viz_panel, fg_color="transparent", height=480)
         self.embed_plot_frame.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 12))
         self.embed_plot_frame.columnconfigure(0, weight=1)
-        self.embed_plot_frame.rowconfigure(0, weight=1)
+        self.embed_plot_frame.rowconfigure(0, weight=0)  # navigation toolbar
+        self.embed_plot_frame.rowconfigure(1, weight=1)  # canvas
         self.embed_plot_frame.grid_propagate(False)
 
         # ── Log panel ────────────────────────────────────────────────────────
@@ -572,28 +574,80 @@ class AnnotatorApp(ctk.CTk):
         self.after(100, self._embed_poll_events)
 
     def _embed_show_figure(self, fig: Any) -> None:
-        """Display a matplotlib figure in the embed plot frame (main thread)."""
+        """Display an interactive matplotlib figure in the plot frame (main thread)."""
         self.visualize_btn.configure(state="normal")
         if fig is None:
             self.embed_status_var.set("Visualization could not be generated.")
             return
         try:
-            from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-            import matplotlib.pyplot as plt
+            from matplotlib.backends.backend_tkagg import (
+                FigureCanvasTkAgg,
+                NavigationToolbar2Tk,
+            )
 
+            # Clear any previous canvas/toolbar before drawing the new one.
+            if self._embed_toolbar is not None:
+                self._embed_toolbar.destroy()
+                self._embed_toolbar = None
             if self._embed_canvas_widget is not None:
                 self._embed_canvas_widget.get_tk_widget().destroy()
                 self._embed_canvas_widget = None
 
             canvas = FigureCanvasTkAgg(fig, master=self.embed_plot_frame)
+            toolbar = NavigationToolbar2Tk(canvas, self.embed_plot_frame, pack_toolbar=False)
+            toolbar.update()
+            toolbar.grid(row=0, column=0, sticky="ew")
+            canvas.get_tk_widget().grid(row=1, column=0, sticky="nsew")
             canvas.draw()
-            canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
             self._embed_canvas_widget = canvas
+            self._embed_toolbar = toolbar
 
-            self.embed_status_var.set("UMAP projection complete.")
-            plt.close(fig)
-        except Exception as exc:
+            self._wire_plot_hover(fig, canvas, toolbar)
+            self.embed_status_var.set(
+                "UMAP ready — toolbar zooms/pans, hover a point for its file name."
+            )
+        except Exception as exc:  # noqa: BLE001 - surface plot errors in the status line.
             self.embed_status_var.set(f"Plot display error: {exc}")
+
+    def _wire_plot_hover(self, fig: Any, canvas: Any, toolbar: Any) -> None:
+        """Show the file name of the nearest scatter point under the cursor."""
+        hover_artists = getattr(fig, "_hover_artists", None)
+        if not hover_artists or not fig.axes:
+            return
+        ax = fig.axes[0]
+        annotation = ax.annotate(
+            "",
+            xy=(0, 0),
+            xytext=(12, 12),
+            textcoords="offset points",
+            bbox={"boxstyle": "round", "fc": "#ffffe0", "ec": "gray", "alpha": 0.95},
+            fontsize=9,
+            zorder=20,
+        )
+        annotation.set_visible(False)
+
+        def hide() -> None:
+            if annotation.get_visible():
+                annotation.set_visible(False)
+                canvas.draw_idle()
+
+        def on_move(event: Any) -> None:
+            # Don't fight the toolbar while panning/zooming.
+            if toolbar.mode or event.inaxes is not ax:
+                hide()
+                return
+            for artist, names in hover_artists:
+                hit, info = artist.contains(event)
+                if hit:
+                    idx = info["ind"][0]
+                    annotation.xy = artist.get_offsets()[idx]
+                    annotation.set_text(names[idx])
+                    annotation.set_visible(True)
+                    canvas.draw_idle()
+                    return
+            hide()
+
+        canvas.mpl_connect("motion_notify_event", on_move)
 
     def _embed_finish_worker(self) -> None:
         self.embed_start_btn.configure(state="normal")
