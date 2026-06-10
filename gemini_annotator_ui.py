@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tkinter interface for the resumable Gemini annotator."""
+"""Modern CustomTkinter interface for the resumable Gemini annotator."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
+
+import customtkinter as ctk
 
 from gemini_annotator import (
     ConfigError,
@@ -29,13 +31,16 @@ from gemini_annotator import (
     today_key,
 )
 
+ctk.set_appearance_mode("system")
+ctk.set_default_color_theme("blue")
 
-class AnnotatorApp(tk.Tk):
+
+class AnnotatorApp(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
         self.title("Gemini Annotator")
-        self.geometry("1220x820")
-        self.minsize(980, 680)
+        self.geometry("1280x880")
+        self.minsize(1000, 700)
 
         self.event_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.worker_thread: threading.Thread | None = None
@@ -54,171 +59,224 @@ class AnnotatorApp(tk.Tk):
         self.progress_var = tk.DoubleVar(value=0)
         self.status_var = tk.StringVar(value="Choose a folder, preview files, then start.")
 
-        self._build_style()
+        self._build_treeview_style()
         self._build_layout()
         self.after(100, self._poll_events)
 
-    def _build_style(self) -> None:
+    def _build_treeview_style(self) -> None:
+        """Style the ttk Treeview to match the modern theme."""
         style = ttk.Style(self)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure("TFrame", background="#f6f7f9")
-        style.configure("Panel.TFrame", background="#ffffff")
-        style.configure("TLabel", background="#f6f7f9", foreground="#1f2933")
-        style.configure("Panel.TLabel", background="#ffffff", foreground="#1f2933")
-        style.configure("Header.TLabel", font=("Segoe UI", 14, "bold"))
-        style.configure("Muted.TLabel", foreground="#52606d")
-        style.configure("Accent.TButton", padding=(14, 7))
-        style.configure("Treeview", rowheight=28, font=("Segoe UI", 9))
-        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
+        style.theme_use("clam")
+        bg = self._apply_appearance_mode(("#ffffff", "#2b2b2b"))
+        fg = self._apply_appearance_mode(("#1a1a2e", "#e0e0e0"))
+        sel_bg = self._apply_appearance_mode(("#3b8ed0", "#1f6aa5"))
+        header_bg = self._apply_appearance_mode(("#f0f0f0", "#333333"))
+        style.configure(
+            "Treeview",
+            background=bg,
+            foreground=fg,
+            fieldbackground=bg,
+            rowheight=34,
+            font=("Segoe UI", 12),
+            borderwidth=0,
+        )
+        style.configure(
+            "Treeview.Heading",
+            background=header_bg,
+            foreground=fg,
+            font=("Segoe UI", 12, "bold"),
+            relief="flat",
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", sel_bg)],
+            foreground=[("selected", "#ffffff")],
+        )
+        style.map(
+            "Treeview.Heading",
+            background=[("active", sel_bg)],
+            foreground=[("active", "#ffffff")],
+        )
 
     def _build_layout(self) -> None:
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
 
-        root = ttk.Frame(self, padding=14)
-        root.grid(row=0, column=0, sticky="nsew")
-        root.columnconfigure(0, weight=1)
-        root.rowconfigure(3, weight=1)
+        # Scrollable container
+        self.main_scroll = ctk.CTkScrollableFrame(self, corner_radius=0)
+        self.main_scroll.grid(row=0, column=0, sticky="nsew", padx=0, pady=0)
+        self.main_scroll.columnconfigure(0, weight=1)
 
-        header = ttk.Frame(root)
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        # Header
+        header = ctk.CTkFrame(self.main_scroll, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 6))
         header.columnconfigure(0, weight=1)
-        ttk.Label(header, text="Gemini Annotator", style="Header.TLabel").grid(
-            row=0, column=0, sticky="w"
-        )
-        ttk.Label(
+        ctk.CTkLabel(
+            header, text="Gemini Annotator", font=ctk.CTkFont(size=22, weight="bold")
+        ).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
             header,
             textvariable=self.status_var,
-            style="Muted.TLabel",
+            font=ctk.CTkFont(size=12),
+            text_color=("gray50", "gray70"),
         ).grid(row=1, column=0, sticky="w", pady=(2, 0))
 
-        self._build_inputs(root)
-        self._build_prompt(root)
-        self._build_table(root)
-        self._build_log(root)
+        self._build_inputs(self.main_scroll)
+        self._build_prompt(self.main_scroll)
+        self._build_table(self.main_scroll)
+        self._build_log(self.main_scroll)
 
-    def _build_inputs(self, parent: ttk.Frame) -> None:
-        panel = ttk.Frame(parent, padding=12, style="Panel.TFrame")
-        panel.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+    def _build_inputs(self, parent: ctk.CTkFrame) -> None:
+        panel = ctk.CTkFrame(parent, corner_radius=10)
+        panel.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 10))
         panel.columnconfigure(1, weight=1)
-        panel.columnconfigure(4, weight=1)
 
-        ttk.Label(panel, text="Data folder", style="Panel.TLabel").grid(
-            row=0, column=0, sticky="w", padx=(0, 8), pady=4
-        )
-        ttk.Entry(panel, textvariable=self.input_folder_var).grid(
-            row=0, column=1, columnspan=3, sticky="ew", pady=4
-        )
-        ttk.Button(panel, text="Browse", command=self._browse_folder).grid(
-            row=0, column=4, sticky="ew", padx=(8, 0), pady=4
-        )
+        pad = {"padx": 12, "pady": 6}
 
-        ttk.Label(panel, text="Labels CSV", style="Panel.TLabel").grid(
-            row=1, column=0, sticky="w", padx=(0, 8), pady=4
+        # Data folder
+        ctk.CTkLabel(panel, text="Data folder", font=ctk.CTkFont(size=13)).grid(
+            row=0, column=0, sticky="w", **pad
         )
-        ttk.Entry(panel, textvariable=self.labels_csv_var).grid(
-            row=1, column=1, columnspan=3, sticky="ew", pady=4
+        ctk.CTkEntry(panel, textvariable=self.input_folder_var, height=32).grid(
+            row=0, column=1, sticky="ew", pady=6, padx=(0, 6)
         )
-        buttons = ttk.Frame(panel, style="Panel.TFrame")
-        buttons.grid(row=1, column=4, sticky="ew", padx=(8, 0), pady=4)
-        buttons.columnconfigure(0, weight=1)
-        buttons.columnconfigure(1, weight=1)
-        ttk.Button(buttons, text="Browse", command=self._browse_csv).grid(
-            row=0, column=0, sticky="ew", padx=(0, 4)
-        )
-        ttk.Button(buttons, text="Clear", command=lambda: self.labels_csv_var.set("")).grid(
-            row=0, column=1, sticky="ew", padx=(4, 0)
+        ctk.CTkButton(panel, text="Browse", width=90, command=self._browse_folder).grid(
+            row=0, column=2, padx=(0, 12), pady=6
         )
 
-        ttk.Label(panel, text="Media", style="Panel.TLabel").grid(
-            row=2, column=0, sticky="w", padx=(0, 8), pady=4
+        # Labels CSV
+        ctk.CTkLabel(panel, text="Labels CSV", font=ctk.CTkFont(size=13)).grid(
+            row=1, column=0, sticky="w", **pad
         )
-        media = ttk.Frame(panel, style="Panel.TFrame")
-        media.grid(row=2, column=1, sticky="w", pady=4)
-        ttk.Radiobutton(media, text="Audio", variable=self.media_type_var, value="audio").grid(
-            row=0, column=0, padx=(0, 12)
+        ctk.CTkEntry(panel, textvariable=self.labels_csv_var, height=32).grid(
+            row=1, column=1, sticky="ew", pady=6, padx=(0, 6)
         )
-        ttk.Radiobutton(media, text="Image", variable=self.media_type_var, value="image").grid(
-            row=0, column=1, padx=(0, 12)
+        csv_btns = ctk.CTkFrame(panel, fg_color="transparent")
+        csv_btns.grid(row=1, column=2, padx=(0, 12), pady=6)
+        ctk.CTkButton(csv_btns, text="Browse", width=60, command=self._browse_csv).grid(
+            row=0, column=0, padx=(0, 4)
         )
-        ttk.Checkbutton(media, text="Recursive", variable=self.recursive_var).grid(
-            row=0, column=2, padx=(0, 12)
+        ctk.CTkButton(
+            csv_btns,
+            text="Clear",
+            width=50,
+            fg_color="gray50",
+            hover_color="gray40",
+            command=lambda: self.labels_csv_var.set(""),
+        ).grid(row=0, column=1)
+
+        # Media options row
+        ctk.CTkLabel(panel, text="Media", font=ctk.CTkFont(size=13)).grid(
+            row=2, column=0, sticky="w", **pad
         )
-        ttk.Checkbutton(media, text="Rewrite prompt", variable=self.rewrite_var).grid(
-            row=0, column=3
+        options_row = ctk.CTkFrame(panel, fg_color="transparent")
+        options_row.grid(row=2, column=1, columnspan=2, sticky="w", pady=6, padx=(0, 12))
+        ctk.CTkRadioButton(
+            options_row, text="Audio", variable=self.media_type_var, value="audio"
+        ).grid(row=0, column=0, padx=(0, 16))
+        ctk.CTkRadioButton(
+            options_row, text="Image", variable=self.media_type_var, value="image"
+        ).grid(row=0, column=1, padx=(0, 20))
+        ctk.CTkCheckBox(options_row, text="Recursive", variable=self.recursive_var).grid(
+            row=0, column=2, padx=(0, 16)
+        )
+        ctk.CTkCheckBox(options_row, text="Rewrite prompt", variable=self.rewrite_var).grid(
+            row=0, column=3, padx=(0, 20)
+        )
+        ctk.CTkLabel(options_row, text="Daily limit:", font=ctk.CTkFont(size=12)).grid(
+            row=0, column=4, padx=(0, 4)
+        )
+        ctk.CTkEntry(options_row, textvariable=self.daily_limit_var, width=70, height=28).grid(
+            row=0, column=5
         )
 
-        ttk.Label(panel, text="Daily limit", style="Panel.TLabel").grid(
-            row=2, column=2, sticky="e", padx=(12, 8), pady=4
+        # Output file
+        ctk.CTkLabel(panel, text="Output file", font=ctk.CTkFont(size=13)).grid(
+            row=3, column=0, sticky="w", **pad
         )
-        ttk.Entry(panel, textvariable=self.daily_limit_var, width=9).grid(
-            row=2, column=3, sticky="w", pady=4
+        ctk.CTkEntry(panel, textvariable=self.output_file_var, height=32).grid(
+            row=3, column=1, sticky="ew", pady=6, padx=(0, 6)
         )
-
-        ttk.Label(panel, text="Output file", style="Panel.TLabel").grid(
-            row=3, column=0, sticky="w", padx=(0, 8), pady=4
-        )
-        ttk.Entry(panel, textvariable=self.output_file_var).grid(
-            row=3, column=1, columnspan=3, sticky="ew", pady=4
-        )
-        ttk.Button(panel, text="Browse", command=self._browse_output).grid(
-            row=3, column=4, sticky="ew", padx=(8, 0), pady=4
+        ctk.CTkButton(panel, text="Browse", width=90, command=self._browse_output).grid(
+            row=3, column=2, padx=(0, 12), pady=6
         )
 
-        ttk.Label(panel, text="State file", style="Panel.TLabel").grid(
-            row=4, column=0, sticky="w", padx=(0, 8), pady=4
+        # State file
+        ctk.CTkLabel(panel, text="State file", font=ctk.CTkFont(size=13)).grid(
+            row=4, column=0, sticky="w", **pad
         )
-        ttk.Entry(panel, textvariable=self.state_file_var).grid(
-            row=4, column=1, columnspan=3, sticky="ew", pady=4
+        ctk.CTkEntry(panel, textvariable=self.state_file_var, height=32).grid(
+            row=4, column=1, sticky="ew", pady=6, padx=(0, 6)
         )
-        ttk.Button(panel, text="Browse", command=self._browse_state).grid(
-            row=4, column=4, sticky="ew", padx=(8, 0), pady=4
+        ctk.CTkButton(panel, text="Browse", width=90, command=self._browse_state).grid(
+            row=4, column=2, padx=(0, 12), pady=6
         )
 
-        ttk.Label(panel, text="Instruction", style="Panel.TLabel").grid(
-            row=5, column=0, sticky="nw", padx=(0, 8), pady=(8, 4)
+        # Instruction
+        ctk.CTkLabel(panel, text="Instruction", font=ctk.CTkFont(size=13)).grid(
+            row=5, column=0, sticky="nw", padx=12, pady=(10, 6)
         )
-        self.instruction_text = tk.Text(panel, height=4, wrap="word", relief="solid", bd=1)
-        self.instruction_text.grid(row=5, column=1, columnspan=4, sticky="ew", pady=(8, 4))
+        self.instruction_text = ctk.CTkTextbox(panel, height=90, corner_radius=6)
+        self.instruction_text.grid(
+            row=5, column=1, columnspan=2, sticky="ew", pady=(10, 6), padx=(0, 12)
+        )
 
-        actions = ttk.Frame(panel, style="Panel.TFrame")
-        actions.grid(row=6, column=1, columnspan=4, sticky="ew", pady=(8, 0))
-        actions.columnconfigure(2, weight=1)
-        self.preview_button = ttk.Button(actions, text="Preview Files", command=self.preview)
+        # Action buttons
+        actions = ctk.CTkFrame(panel, fg_color="transparent")
+        actions.grid(row=6, column=1, columnspan=2, sticky="ew", pady=(6, 14), padx=(0, 12))
+        actions.columnconfigure(3, weight=1)
+
+        self.preview_button = ctk.CTkButton(
+            actions, text="Preview Files", width=120, command=self.preview
+        )
         self.preview_button.grid(row=0, column=0, padx=(0, 8))
-        self.start_button = ttk.Button(
+        self.start_button = ctk.CTkButton(
             actions,
             text="Start / Resume",
-            style="Accent.TButton",
+            width=140,
+            fg_color=("#2563eb", "#1d4ed8"),
+            hover_color=("#1d4ed8", "#1e40af"),
             command=self.start,
         )
         self.start_button.grid(row=0, column=1, padx=(0, 8))
-        self.stop_button = ttk.Button(actions, text="Stop After Current", command=self.stop)
-        self.stop_button.grid(row=0, column=2, sticky="w")
-        self.stop_button.state(["disabled"])
-        ttk.Progressbar(actions, variable=self.progress_var, maximum=100).grid(
-            row=0, column=3, sticky="ew", padx=(12, 0)
+        self.stop_button = ctk.CTkButton(
+            actions,
+            text="Stop After Current",
+            width=140,
+            fg_color=("gray60", "gray40"),
+            hover_color=("gray50", "gray30"),
+            state="disabled",
+            command=self.stop,
         )
+        self.stop_button.grid(row=0, column=2, padx=(0, 16))
+        self.progress_bar = ctk.CTkProgressBar(actions, height=14)
+        self.progress_bar.grid(row=0, column=3, sticky="ew")
+        self.progress_bar.set(0)
 
-    def _build_prompt(self, parent: ttk.Frame) -> None:
-        panel = ttk.Frame(parent, padding=12, style="Panel.TFrame")
-        panel.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+    def _build_prompt(self, parent: ctk.CTkFrame) -> None:
+        panel = ctk.CTkFrame(parent, corner_radius=10)
+        panel.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 10))
         panel.columnconfigure(0, weight=1)
-        ttk.Label(panel, text="Rewritten Prompt", style="Panel.TLabel").grid(
-            row=0, column=0, sticky="w", pady=(0, 6)
-        )
-        self.rewritten_text = tk.Text(panel, height=5, wrap="word", relief="solid", bd=1)
-        self.rewritten_text.grid(row=1, column=0, sticky="ew")
-        self._set_text(self.rewritten_text, "")
+        ctk.CTkLabel(
+            panel, text="Rewritten Prompt", font=ctk.CTkFont(size=13, weight="bold")
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(10, 4))
+        self.rewritten_text = ctk.CTkTextbox(panel, height=100, corner_radius=6, state="disabled")
+        self.rewritten_text.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 12))
 
-    def _build_table(self, parent: ttk.Frame) -> None:
-        panel = ttk.Frame(parent, padding=12, style="Panel.TFrame")
-        panel.grid(row=3, column=0, sticky="nsew", pady=(0, 10))
+    def _build_table(self, parent: ctk.CTkFrame) -> None:
+        panel = ctk.CTkFrame(parent, corner_radius=10)
+        panel.grid(row=3, column=0, sticky="nsew", padx=20, pady=(0, 10))
         panel.columnconfigure(0, weight=1)
-        panel.rowconfigure(0, weight=1)
+        panel.rowconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            panel, text="Results", font=ctk.CTkFont(size=13, weight="bold")
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(10, 4))
+
+        tree_frame = ctk.CTkFrame(panel, fg_color="transparent")
+        tree_frame.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 12))
+        tree_frame.columnconfigure(0, weight=1)
+        tree_frame.rowconfigure(0, weight=1)
 
         columns = (
             "status",
@@ -231,7 +289,9 @@ class AnnotatorApp(tk.Tk):
             "notes",
             "parse_error",
         )
-        self.tree = ttk.Treeview(panel, columns=columns, show="headings", selectmode="browse")
+        self.tree = ttk.Treeview(
+            tree_frame, columns=columns, show="headings", selectmode="browse", height=12
+        )
         headings = {
             "status": "Status",
             "filename": "File",
@@ -244,38 +304,41 @@ class AnnotatorApp(tk.Tk):
             "parse_error": "Parse Error",
         }
         widths = {
-            "status": 100,
-            "filename": 180,
-            "label": 260,
-            "annotation": 130,
-            "label_status": 120,
-            "corrected_label": 260,
-            "confidence": 90,
+            "status": 62,
+            "filename": 200,
+            "label": 270,
+            "annotation": 140,
+            "label_status": 72,
+            "corrected_label": 270,
+            "confidence": 58,
             "notes": 320,
-            "parse_error": 140,
+            "parse_error": 130,
         }
+        centered = {"status", "label_status", "confidence"}
         for column in columns:
-            self.tree.heading(column, text=headings[column])
-            self.tree.column(column, width=widths[column], minwidth=70, stretch=True)
+            anchor = "center" if column in centered else "w"
+            self.tree.heading(column, text=headings[column], anchor=anchor)
+            self.tree.column(
+                column, width=widths[column], minwidth=60, stretch=True, anchor=anchor
+            )
 
-        yscroll = ttk.Scrollbar(panel, orient="vertical", command=self.tree.yview)
-        xscroll = ttk.Scrollbar(panel, orient="horizontal", command=self.tree.xview)
+        yscroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+        xscroll = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
         self.tree.grid(row=0, column=0, sticky="nsew")
         yscroll.grid(row=0, column=1, sticky="ns")
         xscroll.grid(row=1, column=0, sticky="ew")
         self.tree.bind("<<TreeviewSelect>>", self._show_selected_details)
 
-    def _build_log(self, parent: ttk.Frame) -> None:
-        panel = ttk.Frame(parent, padding=12, style="Panel.TFrame")
-        panel.grid(row=4, column=0, sticky="ew")
+    def _build_log(self, parent: ctk.CTkFrame) -> None:
+        panel = ctk.CTkFrame(parent, corner_radius=10)
+        panel.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 20))
         panel.columnconfigure(0, weight=1)
-        ttk.Label(panel, text="Selected Result / Log", style="Panel.TLabel").grid(
-            row=0, column=0, sticky="w", pady=(0, 6)
-        )
-        self.detail_text = tk.Text(panel, height=7, wrap="word", relief="solid", bd=1)
-        self.detail_text.grid(row=1, column=0, sticky="ew")
-        self._set_text(self.detail_text, "")
+        ctk.CTkLabel(
+            panel, text="Selected Result / Log", font=ctk.CTkFont(size=13, weight="bold")
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(10, 4))
+        self.detail_text = ctk.CTkTextbox(panel, height=140, corner_radius=6, state="disabled")
+        self.detail_text.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 12))
 
     def _browse_folder(self) -> None:
         folder = filedialog.askdirectory(title="Choose data folder")
@@ -316,8 +379,44 @@ class AnnotatorApp(tk.Tk):
             self.output_file_var.set(str(runs_dir / f"{slug}_results.jsonl"))
         if not self.state_file_var.get().strip():
             self.state_file_var.set(str(runs_dir / f"{slug}_state.json"))
+        self._load_instruction_from_state()
 
-    def _set_text(self, widget: tk.Text, value: str) -> None:
+    def _load_instruction_from_state(self) -> None:
+        """Load settings from state file if it exists (previous run for this folder)."""
+        state_path = self.state_file_var.get().strip()
+        if not state_path:
+            return
+        path = Path(state_path).expanduser().resolve()
+        if not path.exists():
+            return
+        try:
+            state = load_state(path)
+        except Exception:  # noqa: BLE001
+            return
+
+        # Only restore if state has actual run data
+        if not state.get("raw_instruction"):
+            return
+
+        # Restore instruction
+        if not self._instruction():
+            self.instruction_text.delete("1.0", "end")
+            self.instruction_text.insert("1.0", state["raw_instruction"])
+
+        # Restore labels CSV
+        labels_csv = state.get("labels_csv")
+        if labels_csv and not self.labels_csv_var.get().strip():
+            self.labels_csv_var.set(labels_csv)
+
+        # Restore media type
+        media_type = state.get("media_type")
+        if media_type:
+            self.media_type_var.set(media_type)
+
+        # Auto-run preview
+        self.after(100, self.preview)
+
+    def _set_text(self, widget: ctk.CTkTextbox, value: str) -> None:
         widget.configure(state="normal")
         widget.delete("1.0", "end")
         widget.insert("1.0", value)
@@ -518,10 +617,10 @@ class AnnotatorApp(tk.Tk):
             return
 
         self.stop_event.clear()
-        self.start_button.state(["disabled"])
-        self.preview_button.state(["disabled"])
-        self.stop_button.state(["!disabled"])
-        self.progress_var.set(0)
+        self.start_button.configure(state="disabled")
+        self.preview_button.configure(state="disabled")
+        self.stop_button.configure(state="normal")
+        self.progress_bar.set(0)
         self.status_var.set("Starting run...")
         self._append_log("Starting run.")
 
@@ -656,14 +755,28 @@ class AnnotatorApp(tk.Tk):
                 f"{used_today}/{paths['rewrite_daily_limit']}."
             )
 
-        self.event_queue.put(("status", "Rewriting prompt..."))
-        rewritten = rewrite_instruction(
-            client,
-            raw_instruction=paths["instruction"],
-            rewrite_model="gemini-3.5-flash",
-            max_retries=3,
-            base_sleep_seconds=5.0,
-        )
+        self.event_queue.put(("status", "Rewriting prompt with gemini-3.5-flash..."))
+        try:
+            rewritten = rewrite_instruction(
+                client,
+                raw_instruction=paths["instruction"],
+                rewrite_model="gemini-3.5-flash",
+                max_retries=3,
+                base_sleep_seconds=5.0,
+            )
+        except Exception as exc:  # noqa: BLE001 - fallback to lighter model.
+            self.event_queue.put((
+                "log",
+                f"gemini-3.5-flash failed: {exc}. Falling back to gemini-3.1-flash-lite...",
+            ))
+            self.event_queue.put(("status", "Falling back to gemini-3.1-flash-lite for rewrite..."))
+            rewritten = rewrite_instruction(
+                client,
+                raw_instruction=paths["instruction"],
+                rewrite_model="gemini-3.1-flash-lite",
+                max_retries=3,
+                base_sleep_seconds=5.0,
+            )
         rewrite_counts[date] = used_today + 1
         state["rewritten_instruction"] = rewritten
         state["rewrite_skipped"] = False
@@ -687,7 +800,7 @@ class AnnotatorApp(tk.Tk):
                     key, result = payload
                     self._set_row_result(key, result)
                 elif kind == "progress":
-                    self.progress_var.set(float(payload))
+                    self.progress_bar.set(float(payload) / 100.0)
                 elif kind == "done":
                     self.status_var.set(str(payload))
                     self._append_log(str(payload))
@@ -702,9 +815,9 @@ class AnnotatorApp(tk.Tk):
         self.after(100, self._poll_events)
 
     def _finish_worker(self) -> None:
-        self.start_button.state(["!disabled"])
-        self.preview_button.state(["!disabled"])
-        self.stop_button.state(["disabled"])
+        self.start_button.configure(state="normal")
+        self.preview_button.configure(state="normal")
+        self.stop_button.configure(state="disabled")
 
 
 def main() -> None:
