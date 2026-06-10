@@ -7,6 +7,9 @@ requires-python = ">=3.9"
 dependencies = [
     "google-genai>=1.0.0",
     "customtkinter>=5.2.0",
+    "umap-learn>=0.5",
+    "matplotlib>=3.8",
+    "numpy>=1.24",
 ]
 
 [project.scripts]
@@ -18,7 +21,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["gemini_annotator", "gemini_annotator_ui"]
+py-modules = ["gemini_annotator", "gemini_embedder", "gemini_annotator_ui"]
 
 [tool.uv]
 package = true

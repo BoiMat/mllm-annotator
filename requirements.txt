@@ -1,2 +1,5 @@
 google-genai>=1.0.0
 customtkinter>=5.2.0
+umap-learn>=0.5
+matplotlib>=3.8
+numpy>=1.24

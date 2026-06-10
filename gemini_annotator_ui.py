@@ -30,6 +30,16 @@ from gemini_annotator import (
     save_state,
     today_key,
 )
+from gemini_embedder import (
+    EmbedSkipped,
+    append_embedding_jsonl,
+    discover_files,
+    embed_file,
+    file_key,
+    load_embeddings_jsonl,
+    make_embed_client,
+    visualize_embeddings,
+)
 
 ctk.set_appearance_mode("system")
 ctk.set_default_color_theme("blue")
@@ -47,6 +57,19 @@ class AnnotatorApp(ctk.CTk):
         self.stop_event = threading.Event()
         self.row_payloads: dict[str, dict[str, Any]] = {}
 
+        # ── Embed tab state ──────────────────────────────────────────────────
+        self.embed_folder_var = tk.StringVar()
+        self.embed_labels_csv_var = tk.StringVar()
+        self.embed_media_type_var = tk.StringVar(value="audio")
+        self.embed_recursive_var = tk.BooleanVar(value=False)
+        self.embed_output_var = tk.StringVar()
+        self.embed_progress_var = tk.DoubleVar(value=0)
+        self.embed_status_var = tk.StringVar(value="Choose a folder to embed.")
+        self.embed_worker_thread: threading.Thread | None = None
+        self.embed_stop_event = threading.Event()
+        self.embed_event_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._embed_canvas_widget: Any = None  # matplotlib FigureCanvasTkAgg
+
         self.input_folder_var = tk.StringVar()
         self.labels_csv_var = tk.StringVar()
         self.media_type_var = tk.StringVar(value="audio")
@@ -62,6 +85,7 @@ class AnnotatorApp(ctk.CTk):
         self._build_treeview_style()
         self._build_layout()
         self.after(100, self._poll_events)
+        self.after(100, self._embed_poll_events)
 
     def _build_treeview_style(self) -> None:
         """Style the ttk Treeview to match the modern theme."""
@@ -102,13 +126,24 @@ class AnnotatorApp(ctk.CTk):
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
 
-        # Scrollable container
-        self.main_scroll = ctk.CTkScrollableFrame(self, corner_radius=0)
-        self.main_scroll.grid(row=0, column=0, sticky="nsew", padx=0, pady=0)
-        self.main_scroll.columnconfigure(0, weight=1)
+        self.tabview = ctk.CTkTabview(self, corner_radius=0)
+        self.tabview.grid(row=0, column=0, sticky="nsew", padx=0, pady=0)
 
-        # Header
-        header = ctk.CTkFrame(self.main_scroll, fg_color="transparent")
+        self.tabview.add("Annotate")
+        self.tabview.add("Embed & Visualize")
+
+        self._build_annotate_tab(self.tabview.tab("Annotate"))
+        self._build_embed_tab(self.tabview.tab("Embed & Visualize"))
+
+    def _build_annotate_tab(self, parent: ctk.CTkFrame) -> None:
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(0, weight=1)
+
+        scroll = ctk.CTkScrollableFrame(parent, corner_radius=0)
+        scroll.grid(row=0, column=0, sticky="nsew", padx=0, pady=0)
+        scroll.columnconfigure(0, weight=1)
+
+        header = ctk.CTkFrame(scroll, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 6))
         header.columnconfigure(0, weight=1)
         ctk.CTkLabel(
@@ -121,10 +156,460 @@ class AnnotatorApp(ctk.CTk):
             text_color=("gray50", "gray70"),
         ).grid(row=1, column=0, sticky="w", pady=(2, 0))
 
-        self._build_inputs(self.main_scroll)
-        self._build_prompt(self.main_scroll)
-        self._build_table(self.main_scroll)
-        self._build_log(self.main_scroll)
+        self._build_inputs(scroll)
+        self._build_prompt(scroll)
+        self._build_table(scroll)
+        self._build_log(scroll)
+
+    def _build_embed_tab(self, parent: ctk.CTkFrame) -> None:
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(0, weight=1)
+
+        scroll = ctk.CTkScrollableFrame(parent, corner_radius=0)
+        scroll.grid(row=0, column=0, sticky="nsew")
+        scroll.columnconfigure(0, weight=1)
+
+        # ── Header ───────────────────────────────────────────────────────────
+        header = ctk.CTkFrame(scroll, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 6))
+        header.columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            header, text="Embed & Visualize", font=ctk.CTkFont(size=22, weight="bold")
+        ).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
+            header,
+            textvariable=self.embed_status_var,
+            font=ctk.CTkFont(size=12),
+            text_color=("gray50", "gray70"),
+        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
+
+        # ── Inputs panel ─────────────────────────────────────────────────────
+        inputs = ctk.CTkFrame(scroll, corner_radius=10)
+        inputs.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 10))
+        inputs.columnconfigure(1, weight=1)
+        pad = {"padx": 12, "pady": 6}
+
+        ctk.CTkLabel(inputs, text="Data folder", font=ctk.CTkFont(size=13)).grid(
+            row=0, column=0, sticky="w", **pad
+        )
+        ctk.CTkEntry(inputs, textvariable=self.embed_folder_var, height=32).grid(
+            row=0, column=1, sticky="ew", pady=6, padx=(0, 6)
+        )
+        ctk.CTkButton(inputs, text="Browse", width=90,
+                      command=self._embed_browse_folder).grid(
+            row=0, column=2, padx=(0, 12), pady=6
+        )
+
+        ctk.CTkLabel(inputs, text="Labels CSV", font=ctk.CTkFont(size=13)).grid(
+            row=1, column=0, sticky="w", **pad
+        )
+        ctk.CTkEntry(inputs, textvariable=self.embed_labels_csv_var, height=32).grid(
+            row=1, column=1, sticky="ew", pady=6, padx=(0, 6)
+        )
+        csv_btns = ctk.CTkFrame(inputs, fg_color="transparent")
+        csv_btns.grid(row=1, column=2, padx=(0, 12), pady=6)
+        ctk.CTkButton(csv_btns, text="Browse", width=60,
+                      command=self._embed_browse_csv).grid(row=0, column=0, padx=(0, 4))
+        ctk.CTkButton(
+            csv_btns, text="Clear", width=50,
+            fg_color="gray50", hover_color="gray40",
+            command=lambda: self.embed_labels_csv_var.set(""),
+        ).grid(row=0, column=1)
+
+        ctk.CTkLabel(inputs, text="Output JSONL", font=ctk.CTkFont(size=13)).grid(
+            row=2, column=0, sticky="w", **pad
+        )
+        ctk.CTkEntry(inputs, textvariable=self.embed_output_var, height=32).grid(
+            row=2, column=1, sticky="ew", pady=6, padx=(0, 6)
+        )
+        ctk.CTkButton(inputs, text="Browse", width=90,
+                      command=self._embed_browse_output).grid(
+            row=2, column=2, padx=(0, 12), pady=6
+        )
+
+        ctk.CTkLabel(inputs, text="Media", font=ctk.CTkFont(size=13)).grid(
+            row=3, column=0, sticky="w", **pad
+        )
+        opts = ctk.CTkFrame(inputs, fg_color="transparent")
+        opts.grid(row=3, column=1, columnspan=2, sticky="w", pady=6, padx=(0, 12))
+        ctk.CTkRadioButton(opts, text="Audio",
+                           variable=self.embed_media_type_var, value="audio").grid(
+            row=0, column=0, padx=(0, 16)
+        )
+        ctk.CTkRadioButton(opts, text="Image",
+                           variable=self.embed_media_type_var, value="image").grid(
+            row=0, column=1, padx=(0, 20)
+        )
+        ctk.CTkCheckBox(opts, text="Recursive", variable=self.embed_recursive_var).grid(
+            row=0, column=2, padx=(0, 16)
+        )
+
+        # ── Action row ───────────────────────────────────────────────────────
+        actions = ctk.CTkFrame(inputs, fg_color="transparent")
+        actions.grid(row=4, column=1, columnspan=2, sticky="ew",
+                     pady=(6, 14), padx=(0, 12))
+        actions.columnconfigure(2, weight=1)
+
+        self.embed_start_btn = ctk.CTkButton(
+            actions, text="Start / Resume", width=140,
+            fg_color=("#2563eb", "#1d4ed8"), hover_color=("#1d4ed8", "#1e40af"),
+            command=self._embed_start,
+        )
+        self.embed_start_btn.grid(row=0, column=0, padx=(0, 8))
+
+        self.embed_stop_btn = ctk.CTkButton(
+            actions, text="Stop After Current", width=140,
+            fg_color=("gray60", "gray40"), hover_color=("gray50", "gray30"),
+            state="disabled", command=self._embed_stop,
+        )
+        self.embed_stop_btn.grid(row=0, column=1, padx=(0, 16))
+
+        self.embed_progress_bar = ctk.CTkProgressBar(actions, height=14)
+        self.embed_progress_bar.grid(row=0, column=2, sticky="ew")
+        self.embed_progress_bar.set(0)
+
+        # ── Visualize panel ──────────────────────────────────────────────────
+        viz_panel = ctk.CTkFrame(scroll, corner_radius=10)
+        viz_panel.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 10))
+        viz_panel.columnconfigure(0, weight=1)
+
+        viz_header = ctk.CTkFrame(viz_panel, fg_color="transparent")
+        viz_header.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 4))
+        viz_header.columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            viz_header, text="2-D UMAP Projection",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        ).grid(row=0, column=0, sticky="w")
+        self.visualize_btn = ctk.CTkButton(
+            viz_header, text="Visualize", width=100,
+            command=self._embed_visualize,
+        )
+        self.visualize_btn.grid(row=0, column=1, sticky="e")
+
+        # Placeholder frame where the matplotlib canvas will be embedded
+        self.embed_plot_frame = ctk.CTkFrame(viz_panel, fg_color="transparent", height=480)
+        self.embed_plot_frame.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 12))
+        self.embed_plot_frame.columnconfigure(0, weight=1)
+        self.embed_plot_frame.rowconfigure(0, weight=1)
+        self.embed_plot_frame.grid_propagate(False)
+
+        # ── Log panel ────────────────────────────────────────────────────────
+        log_panel = ctk.CTkFrame(scroll, corner_radius=10)
+        log_panel.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 20))
+        log_panel.columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            log_panel, text="Log", font=ctk.CTkFont(size=13, weight="bold")
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(10, 4))
+        self.embed_log_text = ctk.CTkTextbox(log_panel, height=120, corner_radius=6,
+                                              state="disabled")
+        self.embed_log_text.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 12))
+
+    # ── Embed tab helpers ────────────────────────────────────────────────────
+
+    def _embed_browse_folder(self) -> None:
+        folder = filedialog.askdirectory(title="Choose data folder for embedding")
+        if folder:
+            self.embed_folder_var.set(folder)
+            self._embed_set_default_output(Path(folder))
+            self._embed_auto_detect_labels(Path(folder))
+            self._embed_try_load_existing()
+
+    def _embed_browse_csv(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Choose labels CSV",
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+        )
+        if path:
+            self.embed_labels_csv_var.set(path)
+
+    def _embed_browse_output(self) -> None:
+        path = filedialog.asksaveasfilename(
+            title="Choose embeddings JSONL output",
+            defaultextension=".jsonl",
+            filetypes=[("JSONL files", "*.jsonl"), ("All files", "*.*")],
+        )
+        if path:
+            self.embed_output_var.set(path)
+
+    def _embed_set_default_output(self, folder: Path) -> None:
+        if not self.embed_output_var.get().strip():
+            slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", folder.name).strip("_") or "run"
+            self.embed_output_var.set(str(Path.cwd() / "runs" / f"{slug}_embeddings.jsonl"))
+
+    def _embed_auto_detect_labels(self, folder: Path) -> None:
+        """Auto-populate labels CSV if a .csv file exists in or beside the folder."""
+        if self.embed_labels_csv_var.get().strip():
+            return
+        # Look for a CSV in the folder or its parent with common names
+        candidates = [
+            folder / "labels.csv",
+            folder / "metadata.csv",
+            folder.parent / f"{folder.name}.csv",
+            folder.parent / "labels.csv",
+        ]
+        for candidate in candidates:
+            if candidate.exists() and candidate.is_file():
+                self.embed_labels_csv_var.set(str(candidate))
+                return
+        # Fallback: any single CSV in the folder
+        csvs = [p for p in folder.iterdir() if p.suffix.lower() == ".csv"]
+        if len(csvs) == 1:
+            self.embed_labels_csv_var.set(str(csvs[0]))
+
+    def _embed_try_load_existing(self) -> None:
+        """If embeddings already exist for the selected folder, show the UMAP plot."""
+        output_str = self.embed_output_var.get().strip()
+        if not output_str:
+            return
+        output_file = Path(output_str).expanduser().resolve()
+        if not output_file.exists():
+            return
+        try:
+            from gemini_embedder import load_embeddings_jsonl
+            records = load_embeddings_jsonl(output_file)
+            if len(records) >= 4:
+                count = len(records)
+                self.embed_status_var.set(
+                    f"Found {count} existing embeddings. Showing projection…"
+                )
+                self.after(100, self._embed_visualize)
+            elif records:
+                self.embed_status_var.set(
+                    f"Found {len(records)} embedding(s). Need ≥4 to visualize."
+                )
+        except Exception:
+            pass
+
+    def _embed_append_log(self, message: str) -> None:
+        self.embed_log_text.configure(state="normal")
+        current = self.embed_log_text.get("1.0", "end").strip()
+        next_text = f"{current}\n{message}".strip() if current else message
+        self.embed_log_text.delete("1.0", "end")
+        self.embed_log_text.insert("1.0", next_text)
+        self.embed_log_text.see("end")
+        self.embed_log_text.configure(state="disabled")
+
+    def _embed_start(self) -> None:
+        if self.embed_worker_thread and self.embed_worker_thread.is_alive():
+            return
+
+        folder_str = self.embed_folder_var.get().strip()
+        output_str = self.embed_output_var.get().strip()
+        if not folder_str:
+            messagebox.showerror("Cannot start", "Choose a data folder first.")
+            return
+        folder = Path(folder_str).expanduser().resolve()
+        if not folder.is_dir():
+            messagebox.showerror("Cannot start", f"Folder not found: {folder}")
+            return
+        if not output_str:
+            self._embed_set_default_output(folder)
+            output_str = self.embed_output_var.get().strip()
+        output_file = Path(output_str).expanduser().resolve()
+
+        labels_str = self.embed_labels_csv_var.get().strip()
+        labels_csv = Path(labels_str).expanduser().resolve() if labels_str else None
+
+        media_type = self.embed_media_type_var.get()
+        recursive = self.embed_recursive_var.get()
+
+        self.embed_stop_event.clear()
+        self.embed_start_btn.configure(state="disabled")
+        self.embed_stop_btn.configure(state="normal")
+        self.embed_progress_bar.set(0)
+        self.embed_status_var.set("Starting embedding run…")
+        self._embed_append_log("Starting embedding run.")
+
+        self.embed_worker_thread = threading.Thread(
+            target=self._embed_worker,
+            args=(folder, media_type, recursive, labels_csv, output_file),
+            daemon=True,
+        )
+        self.embed_worker_thread.start()
+
+    def _embed_stop(self) -> None:
+        self.embed_stop_event.set()
+        self.embed_status_var.set("Stop requested. Finishing current file…")
+
+    def _embed_worker(
+        self,
+        folder: Path,
+        media_type: str,
+        recursive: bool,
+        labels_csv: Path | None,
+        output_file: Path,
+    ) -> None:
+        try:
+            from gemini_embedder import (
+                EmbedSkipped,
+                RateLimitReached,
+                append_embedding_jsonl,
+                discover_files,
+                embed_file,
+                file_key,
+                load_embeddings_jsonl,
+                make_embed_client,
+            )
+
+            files = discover_files(folder, media_type, recursive)
+            if not files:
+                self.embed_event_queue.put(("done", f"No {media_type} files found in {folder}."))
+                return
+
+            # Load labels if CSV provided (optional – mismatch is not fatal here)
+            labels: dict[str, str] = {}
+            if labels_csv:
+                try:
+                    from gemini_annotator import load_labels
+                    keys = {file_key(p, folder, recursive) for p in files}
+                    labels = load_labels(labels_csv, keys)
+                except Exception as exc:
+                    self.embed_event_queue.put(("log", f"Warning: labels CSV issue: {exc}"))
+
+            already_done = load_embeddings_jsonl(output_file)
+            pending = [p for p in files if file_key(p, folder, recursive) not in already_done]
+            total = len(files)
+
+            self.embed_event_queue.put((
+                "status",
+                f"{total} file(s) found. {len(already_done)} already embedded. "
+                f"{len(pending)} remaining.",
+            ))
+
+            if not pending:
+                self.embed_event_queue.put(("done", "Nothing to embed — all files already done."))
+                return
+
+            client = make_embed_client()
+
+            for idx, path in enumerate(pending, start=1):
+                if self.embed_stop_event.is_set():
+                    self.embed_event_queue.put(("done", "Stopped."))
+                    return
+
+                key = file_key(path, folder, recursive)
+                self.embed_event_queue.put(("status", f"[{idx}/{len(pending)}] {key}"))
+
+                try:
+                    vector = embed_file(client, path)
+                except EmbedSkipped as exc:
+                    self.embed_event_queue.put(("log", f"Skipped {key}: {exc}"))
+                    self.embed_event_queue.put(("progress", (idx / len(pending)) * 100))
+                    continue
+                except RateLimitReached as exc:
+                    self.embed_event_queue.put(("log", f"Rate limit: {exc}"))
+                    self.embed_event_queue.put(("done", "Rate limit reached. State saved; re-run to resume."))
+                    return
+
+                record = {
+                    "filename": key,
+                    "label": labels.get(key),
+                    "embedding": vector,
+                }
+                append_embedding_jsonl(output_file, record)
+                self.embed_event_queue.put(("progress", (idx / len(pending)) * 100))
+
+            self.embed_event_queue.put(("done", f"Done. Embeddings saved to {output_file}"))
+        except Exception as exc:
+            self.embed_event_queue.put(("error", str(exc)))
+
+    def _embed_visualize(self) -> None:
+        output_str = self.embed_output_var.get().strip()
+        if not output_str:
+            messagebox.showerror("Visualize", "No output JSONL file selected.")
+            return
+        output_file = Path(output_str).expanduser().resolve()
+        if not output_file.exists():
+            messagebox.showerror("Visualize", f"File not found: {output_file}")
+            return
+
+        self.embed_status_var.set("Running UMAP projection…")
+        self.visualize_btn.configure(state="disabled")
+        self.update_idletasks()
+
+        threading.Thread(
+            target=self._embed_visualize_worker,
+            args=(output_file,),
+            daemon=True,
+        ).start()
+
+    def _embed_visualize_worker(self, output_file: Path) -> None:
+        """Run UMAP in background thread and post result to event queue."""
+        try:
+            from gemini_embedder import load_embeddings_jsonl, umap_cache_path, visualize_embeddings
+
+            records = list(load_embeddings_jsonl(output_file).values())
+            if len(records) < 4:
+                self.embed_event_queue.put(("log", "Need at least 4 embedded files to run UMAP."))
+                self.embed_event_queue.put(("viz_done", None))
+                return
+
+            cache = umap_cache_path(output_file)
+            fig = visualize_embeddings(records, cache_path=cache)
+            self.embed_event_queue.put(("viz_done", fig))
+        except Exception as exc:
+            self.embed_event_queue.put(("log", f"Visualization failed: {exc}"))
+            self.embed_event_queue.put(("viz_done", None))
+
+    def _embed_poll_events(self) -> None:
+        try:
+            while True:
+                kind, payload = self.embed_event_queue.get_nowait()
+                if kind == "status":
+                    self.embed_status_var.set(str(payload))
+                    self._embed_append_log(str(payload))
+                elif kind == "log":
+                    self._embed_append_log(str(payload))
+                elif kind == "progress":
+                    self.embed_progress_bar.set(float(payload) / 100.0)
+                elif kind == "viz_done":
+                    self._embed_show_figure(payload)
+                elif kind == "done":
+                    self.embed_status_var.set(str(payload))
+                    self._embed_append_log(str(payload))
+                    self._embed_finish_worker()
+                elif kind == "error":
+                    self.embed_status_var.set("Run failed.")
+                    self._embed_append_log(str(payload))
+                    messagebox.showerror("Embedding failed", str(payload))
+                    self._embed_finish_worker()
+        except queue.Empty:
+            pass
+        self.after(100, self._embed_poll_events)
+
+    def _embed_show_figure(self, fig: Any) -> None:
+        """Display a matplotlib figure in the embed plot frame (main thread)."""
+        self.visualize_btn.configure(state="normal")
+        if fig is None:
+            self.embed_status_var.set("Visualization could not be generated.")
+            return
+        try:
+            from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+            import matplotlib.pyplot as plt
+
+            if self._embed_canvas_widget is not None:
+                self._embed_canvas_widget.get_tk_widget().destroy()
+                self._embed_canvas_widget = None
+
+            canvas = FigureCanvasTkAgg(fig, master=self.embed_plot_frame)
+            canvas.draw()
+            canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
+            self._embed_canvas_widget = canvas
+
+            self.embed_status_var.set("UMAP projection complete.")
+            plt.close(fig)
+        except Exception as exc:
+            self.embed_status_var.set(f"Plot display error: {exc}")
+
+    def _embed_finish_worker(self) -> None:
+        self.embed_start_btn.configure(state="normal")
+        self.embed_stop_btn.configure(state="disabled")
+        # Auto-visualize if there's an output file with enough records
+        output_str = self.embed_output_var.get().strip()
+        if output_str:
+            output_file = Path(output_str).expanduser().resolve()
+            if output_file.exists():
+                self.after(200, self._embed_visualize)
 
     def _build_inputs(self, parent: ctk.CTkFrame) -> None:
         panel = ctk.CTkFrame(parent, corner_radius=10)
