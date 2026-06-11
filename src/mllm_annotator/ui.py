@@ -14,7 +14,15 @@ from typing import Any
 
 import customtkinter as ctk
 
-from .config import ConfigError, get_api_key, store_api_key
+from .config import (
+    BACKENDS,
+    DEFAULT_BACKEND,
+    ConfigError,
+    clear_api_key,
+    has_api_key,
+    key_source,
+    store_api_key,
+)
 from .core import (
     DEFAULT_PROCESS_MODEL,
     DEFAULT_REWRITE_MODEL,
@@ -88,10 +96,14 @@ class AnnotatorApp(ctk.CTk):
         self.progress_var = tk.DoubleVar(value=0)
         self.status_var = tk.StringVar(value="Choose a folder, preview files, then start.")
 
+        self._settings_win: ctk.CTkToplevel | None = None
+
         self._build_treeview_style()
         self._build_layout()
         self.after(100, self._poll_events)
         self.after(100, self._embed_poll_events)
+        # First launch: if no backend key is configured, open the dialog once.
+        self.after(400, self._maybe_prompt_first_launch)
 
     def _build_treeview_style(self) -> None:
         """Style the ttk Treeview to match the modern theme."""
@@ -130,10 +142,23 @@ class AnnotatorApp(ctk.CTk):
 
     def _build_layout(self) -> None:
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+
+        # ── Top bar (persistent, above the tabs) ─────────────────────────────
+        topbar = ctk.CTkFrame(self, corner_radius=0, height=44)
+        topbar.grid(row=0, column=0, sticky="ew")
+        topbar.grid_propagate(False)
+        self.set_key_button = ctk.CTkButton(
+            topbar,
+            text="Set API Key",
+            width=110,
+            height=28,
+            command=self._open_api_key_settings,
+        )
+        self.set_key_button.grid(row=0, column=0, padx=12, pady=8, sticky="w")
 
         self.tabview = ctk.CTkTabview(self, corner_radius=0)
-        self.tabview.grid(row=0, column=0, sticky="nsew", padx=0, pady=0)
+        self.tabview.grid(row=1, column=0, sticky="nsew", padx=0, pady=0)
 
         self.tabview.add("Annotate")
         self.tabview.add("Embed & Visualize")
@@ -398,7 +423,7 @@ class AnnotatorApp(ctk.CTk):
     def _embed_start(self) -> None:
         if self.embed_worker_thread and self.embed_worker_thread.is_alive():
             return
-        if not self._ensure_api_key():
+        if not self._require_api_key():
             return
 
         folder_str = self.embed_folder_var.get().strip()
@@ -759,7 +784,7 @@ class AnnotatorApp(ctk.CTk):
         # Action buttons
         actions = ctk.CTkFrame(panel, fg_color="transparent")
         actions.grid(row=6, column=1, columnspan=2, sticky="ew", pady=(6, 14), padx=(0, 12))
-        actions.columnconfigure(4, weight=1)
+        actions.columnconfigure(3, weight=1)
 
         self.preview_button = ctk.CTkButton(
             actions, text="Preview Files", width=120, command=self.preview
@@ -784,17 +809,8 @@ class AnnotatorApp(ctk.CTk):
             command=self.stop,
         )
         self.stop_button.grid(row=0, column=2, padx=(0, 16))
-        self.api_key_button = ctk.CTkButton(
-            actions,
-            text="API Key",
-            width=90,
-            fg_color=("gray70", "gray30"),
-            hover_color=("gray60", "gray25"),
-            command=self._prompt_api_key,
-        )
-        self.api_key_button.grid(row=0, column=3, padx=(0, 16))
         self.progress_bar = ctk.CTkProgressBar(actions, height=14)
-        self.progress_bar.grid(row=0, column=4, sticky="ew")
+        self.progress_bar.grid(row=0, column=3, sticky="ew")
         self.progress_bar.set(0)
 
     def _build_prompt(self, parent: ctk.CTkFrame) -> None:
@@ -1153,7 +1169,7 @@ class AnnotatorApp(ctk.CTk):
     def start(self) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
             return
-        if not self._ensure_api_key():
+        if not self._require_api_key():
             return
         try:
             paths = self._paths(require_instruction=True)
@@ -1372,68 +1388,131 @@ class AnnotatorApp(ctk.CTk):
         self.preview_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
 
-    def _ensure_api_key(self) -> bool:
-        """Return True if an API key is available, prompting for one if not."""
-        try:
-            get_api_key()
+    def _require_api_key(self, backend_id: str = DEFAULT_BACKEND) -> bool:
+        """True if *backend_id* has a key; else show an error and return False."""
+        if has_api_key(backend_id):
             return True
-        except ConfigError:
-            return self._prompt_api_key()
+        messagebox.showerror(
+            "API key required",
+            f"No API key is set for {BACKENDS[backend_id].label}.\n\n"
+            "Click 'Set API Key' in the top-left corner to add one.",
+        )
+        return False
 
-    def _prompt_api_key(self) -> bool:
-        """Modal dialog to enter an API key; stores it in the OS keyring."""
+    def _maybe_prompt_first_launch(self) -> None:
+        """On first launch with no key configured, open the key dialog once."""
+        if not has_api_key():
+            self._open_api_key_settings()
+
+    def _open_api_key_settings(self) -> None:
+        """Open (or focus) the per-backend API-key manager."""
+        if self._settings_win is not None and self._settings_win.winfo_exists():
+            self._settings_win.lift()
+            self._settings_win.focus()
+            return
+
         win = ctk.CTkToplevel(self)
-        win.title("Gemini API key")
-        win.geometry("460x220")
+        self._settings_win = win
+        win.title("API keys")
         win.transient(self)
         win.resizable(False, False)
-        result = {"saved": False}
 
         ctk.CTkLabel(
             win,
-            text="Enter your Gemini API key.\nIt is stored securely in your OS keyring.",
+            text=(
+                "Enter an API key for each backend you want to use.\n"
+                "Keys are stored securely in your OS keyring."
+            ),
             font=ctk.CTkFont(size=13),
             justify="left",
-        ).pack(padx=18, pady=(18, 8), anchor="w")
+        ).pack(padx=18, pady=(18, 10), anchor="w")
 
-        entry = ctk.CTkEntry(win, show="•", width=420)
-        entry.pack(padx=18, pady=4)
+        for backend in BACKENDS.values():
+            self._build_backend_row(win, backend)
+
+        ctk.CTkButton(win, text="Close", width=90, command=win.destroy).pack(
+            padx=18, pady=(6, 16), anchor="e"
+        )
+
+        win.after(200, lambda: win.winfo_exists() and win.grab_set())
+
+    def _build_backend_row(self, parent: ctk.CTkToplevel, backend) -> None:
+        frame = ctk.CTkFrame(parent, corner_radius=8)
+        frame.pack(padx=18, pady=6, fill="x")
+        frame.columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            frame, text=backend.label, font=ctk.CTkFont(size=13, weight="bold")
+        ).grid(row=0, column=0, columnspan=4, sticky="w", padx=12, pady=(10, 0))
+
+        status = ctk.CTkLabel(
+            frame, text="", font=ctk.CTkFont(size=11),
+            text_color=("gray40", "gray60"),
+        )
+        status.grid(row=1, column=0, columnspan=4, sticky="w", padx=12, pady=(0, 6))
+
+        entry = ctk.CTkEntry(
+            frame, show="•", placeholder_text="Paste API key", width=300
+        )
+        entry.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 12))
 
         show_var = tk.BooleanVar(value=False)
         ctk.CTkCheckBox(
-            win,
-            text="Show",
-            variable=show_var,
+            frame, text="Show", width=60, variable=show_var,
             command=lambda: entry.configure(show="" if show_var.get() else "•"),
-        ).pack(padx=18, pady=6, anchor="w")
+        ).grid(row=2, column=1, padx=(0, 8), pady=(0, 12))
+
+        save_btn = ctk.CTkButton(frame, text="Save", width=70)
+        save_btn.grid(row=2, column=2, padx=(0, 8), pady=(0, 12))
+        save_fg = save_btn.cget("fg_color")
+        save_hover = save_btn.cget("hover_color")
+        clear_btn = ctk.CTkButton(
+            frame, text="Clear", width=70,
+            fg_color="gray50", hover_color="gray40",
+        )
+        clear_btn.grid(row=2, column=3, padx=(0, 12), pady=(0, 12))
+
+        def refresh() -> None:
+            source = key_source(backend.id)
+            if source == "environment":
+                status.configure(
+                    text="Set via environment / .env (takes priority over a saved key)."
+                )
+                clear_btn.configure(state="disabled")
+            elif source == "keyring":
+                status.configure(text="Saved in your OS keyring.")
+                clear_btn.configure(state="normal")
+            else:
+                status.configure(text="Not set.")
+                clear_btn.configure(state="disabled")
 
         def save() -> None:
             key = entry.get().strip()
             if not key:
                 return
             try:
-                store_api_key(key)
+                store_api_key(key, backend.id)
             except ConfigError as exc:
-                messagebox.showerror("API key", str(exc), parent=win)
+                messagebox.showerror("API key", str(exc), parent=self._settings_win)
                 return
-            result["saved"] = True
-            win.destroy()
+            entry.delete(0, "end")
+            refresh()
+            # Brief green "Saved ✓" confirmation, then revert.
+            save_btn.configure(text="Saved ✓", fg_color="#16a34a", hover_color="#15803d")
+            save_btn.after(
+                1600,
+                lambda: save_btn.winfo_exists()
+                and save_btn.configure(text="Save", fg_color=save_fg, hover_color=save_hover),
+            )
 
-        buttons = ctk.CTkFrame(win, fg_color="transparent")
-        buttons.pack(padx=18, pady=14, fill="x")
-        ctk.CTkButton(buttons, text="Save", width=90, command=save).pack(
-            side="right", padx=(6, 0)
-        )
-        ctk.CTkButton(
-            buttons, text="Cancel", width=90,
-            fg_color="gray50", hover_color="gray40", command=win.destroy,
-        ).pack(side="right")
+        def clear() -> None:
+            clear_api_key(backend.id)
+            refresh()
 
+        save_btn.configure(command=save)
+        clear_btn.configure(command=clear)
         entry.bind("<Return>", lambda _e: save())
-        entry.focus_set()
-        win.after(200, win.grab_set)  # grab once the window is viewable
-        win.wait_window()
-        return result["saved"]
+        refresh()
 
 
 def main() -> None:

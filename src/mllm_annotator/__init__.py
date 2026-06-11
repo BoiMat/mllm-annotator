@@ -8,15 +8,26 @@ from __future__ import annotations
 
 __version__ = "0.1.0"
 
-from .config import ConfigError, clear_api_key, get_api_key, store_api_key
+from .config import (
+    BACKENDS,
+    Backend,
+    ConfigError,
+    clear_api_key,
+    get_api_key,
+    has_api_key,
+    store_api_key,
+)
 from .core import MediaItem, RateLimitReached
 
 __all__ = [
     "__version__",
+    "BACKENDS",
+    "Backend",
     "ConfigError",
     "MediaItem",
     "RateLimitReached",
     "get_api_key",
+    "has_api_key",
     "store_api_key",
     "clear_api_key",
 ]
