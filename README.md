@@ -44,9 +44,10 @@ Provide a Gemini API key in any one of these ways (checked in this order):
    GEMINI_API_KEY=your_api_key
    ```
 
-3. saved from inside the GUI — click **API Key**, paste it, and it is stored
-   securely in your OS keyring (Windows Credential Manager / macOS Keychain /
-   Linux Secret Service). No plaintext file is written.
+3. saved from inside the GUI — click **Set API Key** in the top-left corner (it
+   also opens automatically on first launch if no key is found), paste the key,
+   and it is stored securely in your OS keyring (Windows Credential Manager /
+   macOS Keychain / Linux Secret Service). No plaintext file is written.
 
 `.env` is ignored by git, and keys are never written into the built package.
 
