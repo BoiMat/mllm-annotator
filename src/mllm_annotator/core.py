@@ -304,7 +304,11 @@ def configure_state(
             mismatches.append("input folder")
         if saved_media_type and saved_media_type != media_type:
             mismatches.append("media type")
-        if saved_labels_csv != labels_csv_value:
+        # `labels_csv` can legitimately be None (no CSV), so a truthiness guard
+        # is not enough; only compare when a prior run actually configured it.
+        # (A state file written only by the GUI's Approve step has the spec but
+        # no run config yet, so it must not be treated as a different run.)
+        if "labels_csv" in state and saved_labels_csv != labels_csv_value:
             mismatches.append("labels CSV")
         if mismatches:
             joined = ", ".join(mismatches)
