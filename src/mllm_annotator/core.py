@@ -287,6 +287,7 @@ def configure_state(
     process_model: str,
     rewrite_model: str,
     state_path: Path,
+    recursive: bool = False,
 ) -> None:
     current_hash = instruction_hash(raw_instruction)
     saved_hash = state.get("instruction_hash")
@@ -321,6 +322,7 @@ def configure_state(
             "labels_csv": labels_csv_value,
             "process_model": process_model,
             "rewrite_model": rewrite_model,
+            "recursive": bool(recursive),
         }
     )
 
@@ -926,6 +928,7 @@ def run(args: argparse.Namespace) -> int:
         process_model=args.process_model,
         rewrite_model=args.rewrite_model,
         state_path=state_path,
+        recursive=args.recursive,
     )
     processed = state.setdefault("processed", {})
     pending = [item for item in items if item.key not in processed]

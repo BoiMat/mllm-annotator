@@ -77,6 +77,8 @@ class AnnotatorApp(ctk.CTk):
         self.current_spec: dict[str, Any] | None = None
         self.tree_columns: tuple[str, ...] = ()
         self._spec_approved = False
+        self._spec_collapsed = False
+        self._paths_collapsed = True
         self._proposed_input_columns: list[dict[str, Any]] = []
         self._field_rows: list[dict[str, Any]] = []
         self.propose_thread: threading.Thread | None = None
@@ -761,27 +763,48 @@ class AnnotatorApp(ctk.CTk):
             row=0, column=5
         )
 
-        # Output file
-        ctk.CTkLabel(panel, text="Output file", font=ctk.CTkFont(size=13)).grid(
-            row=3, column=0, sticky="w", **pad
+        # Output & state files (collapsed by default — defaults live in the
+        # chosen data folder, so most users never need to open this).
+        self.paths_toggle_button = ctk.CTkButton(
+            panel,
+            text="▸  Output & state files",
+            anchor="w",
+            width=220,
+            height=26,
+            fg_color="transparent",
+            hover_color=("gray85", "gray25"),
+            text_color=("gray30", "gray70"),
+            font=ctk.CTkFont(size=12),
+            command=self._toggle_paths_section,
         )
-        ctk.CTkEntry(panel, textvariable=self.output_file_var, height=32).grid(
-            row=3, column=1, sticky="ew", pady=6, padx=(0, 6)
-        )
-        ctk.CTkButton(panel, text="Browse", width=90, command=self._browse_output).grid(
-            row=3, column=2, padx=(0, 12), pady=6
-        )
+        self.paths_toggle_button.grid(row=3, column=0, columnspan=3, sticky="w", padx=8)
 
-        # State file
-        ctk.CTkLabel(panel, text="State file", font=ctk.CTkFont(size=13)).grid(
-            row=4, column=0, sticky="w", **pad
+        self.paths_frame = ctk.CTkFrame(panel, fg_color="transparent")
+        self.paths_frame.grid(row=4, column=0, columnspan=3, sticky="ew")
+        self.paths_frame.columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(self.paths_frame, text="Output file", font=ctk.CTkFont(size=13)).grid(
+            row=0, column=0, sticky="w", **pad
         )
-        ctk.CTkEntry(panel, textvariable=self.state_file_var, height=32).grid(
-            row=4, column=1, sticky="ew", pady=6, padx=(0, 6)
+        ctk.CTkEntry(self.paths_frame, textvariable=self.output_file_var, height=32).grid(
+            row=0, column=1, sticky="ew", pady=6, padx=(0, 6)
         )
-        ctk.CTkButton(panel, text="Browse", width=90, command=self._browse_state).grid(
-            row=4, column=2, padx=(0, 12), pady=6
+        ctk.CTkButton(
+            self.paths_frame, text="Browse", width=90, command=self._browse_output
+        ).grid(row=0, column=2, padx=(0, 12), pady=6)
+
+        ctk.CTkLabel(self.paths_frame, text="State file", font=ctk.CTkFont(size=13)).grid(
+            row=1, column=0, sticky="w", **pad
         )
+        ctk.CTkEntry(self.paths_frame, textvariable=self.state_file_var, height=32).grid(
+            row=1, column=1, sticky="ew", pady=6, padx=(0, 6)
+        )
+        ctk.CTkButton(
+            self.paths_frame, text="Browse", width=90, command=self._browse_state
+        ).grid(row=1, column=2, padx=(0, 12), pady=6)
+
+        # Collapsed by default.
+        self.paths_frame.grid_remove()
 
         # Instruction
         ctk.CTkLabel(panel, text="Instruction", font=ctk.CTkFont(size=13)).grid(
@@ -807,15 +830,23 @@ class AnnotatorApp(ctk.CTk):
         panel.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 10))
         panel.columnconfigure(0, weight=1)
 
-        # ── Header with Propose / Approve actions ────────────────────────────
+        # ── Header: collapse toggle + Propose / Approve actions ──────────────
         header_row = ctk.CTkFrame(panel, fg_color="transparent")
         header_row.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 2))
         header_row.columnconfigure(0, weight=1)
-        ctk.CTkLabel(
+        self.spec_toggle_button = ctk.CTkButton(
             header_row,
-            text="Annotation Spec",
+            text="▾  Annotation Spec",
+            anchor="w",
+            width=200,
+            height=28,
+            fg_color="transparent",
+            hover_color=("gray85", "gray25"),
+            text_color=("gray10", "gray90"),
             font=ctk.CTkFont(size=13, weight="bold"),
-        ).grid(row=0, column=0, sticky="w")
+            command=self._toggle_spec_section,
+        )
+        self.spec_toggle_button.grid(row=0, column=0, sticky="w")
         self.propose_button = ctk.CTkButton(
             header_row, text="Propose with Gemini", width=160,
             command=self._propose_spec,
@@ -828,8 +859,14 @@ class AnnotatorApp(ctk.CTk):
         )
         self.approve_button.grid(row=0, column=2, sticky="e")
 
+        # ── Collapsible body ─────────────────────────────────────────────────
+        self.spec_body = ctk.CTkFrame(panel, fg_color="transparent")
+        self.spec_body.grid(row=1, column=0, sticky="ew")
+        self.spec_body.columnconfigure(0, weight=1)
+        body = self.spec_body
+
         ctk.CTkLabel(
-            panel,
+            body,
             text=(
                 "Click Propose to let Gemini design the rewritten instruction and "
                 "the output fields from your instruction (and CSV, if any). Review "
@@ -839,19 +876,19 @@ class AnnotatorApp(ctk.CTk):
             text_color=("gray50", "gray70"),
             justify="left",
             wraplength=1000,
-        ).grid(row=1, column=0, sticky="w", padx=12, pady=(0, 8))
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(0, 8))
 
         # ── Rewritten instruction ────────────────────────────────────────────
         ctk.CTkLabel(
-            panel, text="Rewritten instruction", font=ctk.CTkFont(size=12, weight="bold")
-        ).grid(row=2, column=0, sticky="w", padx=12, pady=(0, 2))
-        self.spec_instruction_text = ctk.CTkTextbox(panel, height=110, corner_radius=6)
-        self.spec_instruction_text.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 8))
+            body, text="Rewritten instruction", font=ctk.CTkFont(size=12, weight="bold")
+        ).grid(row=1, column=0, sticky="w", padx=12, pady=(0, 2))
+        self.spec_instruction_text = ctk.CTkTextbox(body, height=110, corner_radius=6)
+        self.spec_instruction_text.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 8))
         self._bind_local_scroll(self.spec_instruction_text)
 
         # ── CSV columns used ─────────────────────────────────────────────────
-        cols_row = ctk.CTkFrame(panel, fg_color="transparent")
-        cols_row.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 8))
+        cols_row = ctk.CTkFrame(body, fg_color="transparent")
+        cols_row.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 8))
         ctk.CTkLabel(
             cols_row, text="CSV columns used:", font=ctk.CTkFont(size=12, weight="bold")
         ).grid(row=0, column=0, sticky="w", padx=(0, 6))
@@ -862,8 +899,8 @@ class AnnotatorApp(ctk.CTk):
         self.spec_columns_label.grid(row=0, column=1, sticky="w")
 
         # ── Output fields editor ─────────────────────────────────────────────
-        fields_header = ctk.CTkFrame(panel, fg_color="transparent")
-        fields_header.grid(row=5, column=0, sticky="ew", padx=12, pady=(0, 2))
+        fields_header = ctk.CTkFrame(body, fg_color="transparent")
+        fields_header.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 2))
         fields_header.columnconfigure(0, weight=1)
         ctk.CTkLabel(
             fields_header, text="Output fields", font=ctk.CTkFont(size=12, weight="bold")
@@ -875,8 +912,8 @@ class AnnotatorApp(ctk.CTk):
         ).grid(row=0, column=1, sticky="e")
 
         # Column captions for the field rows
-        caption = ctk.CTkFrame(panel, fg_color="transparent")
-        caption.grid(row=6, column=0, sticky="ew", padx=12, pady=(0, 2))
+        caption = ctk.CTkFrame(body, fg_color="transparent")
+        caption.grid(row=5, column=0, sticky="ew", padx=12, pady=(0, 2))
         for col, (text, width) in enumerate(
             [("Name", 160), ("Type", 110), ("Values (string only)", 220),
              ("Description", 280), ("", 40)]
@@ -887,15 +924,15 @@ class AnnotatorApp(ctk.CTk):
             )
             lbl.grid(row=0, column=col, sticky="w", padx=(0, 6))
 
-        self.fields_container = ctk.CTkFrame(panel, fg_color="transparent")
-        self.fields_container.grid(row=7, column=0, sticky="ew", padx=12, pady=(0, 8))
+        self.fields_container = ctk.CTkFrame(body, fg_color="transparent")
+        self.fields_container.grid(row=6, column=0, sticky="ew", padx=12, pady=(0, 8))
 
         # Start with the default fields so the table has columns before a run.
         self._render_field_rows(DEFAULT_OUTPUT_FIELDS)
 
-        # ── Run controls (Start / Stop / progress), just above the Results ───
+        # ── Run controls (Start / Stop / progress), always visible ───────────
         run_actions = ctk.CTkFrame(panel, fg_color="transparent")
-        run_actions.grid(row=8, column=0, sticky="ew", padx=12, pady=(0, 14))
+        run_actions.grid(row=2, column=0, sticky="ew", padx=12, pady=(8, 14))
         run_actions.columnconfigure(2, weight=1)
 
         self.start_button = ctk.CTkButton(
@@ -944,6 +981,27 @@ class AnnotatorApp(ctk.CTk):
 
         for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             inner.bind(sequence, handler)
+
+    def _toggle_paths_section(self) -> None:
+        self._paths_collapsed = not self._paths_collapsed
+        if self._paths_collapsed:
+            self.paths_frame.grid_remove()
+            self.paths_toggle_button.configure(text="▸  Output & state files")
+        else:
+            self.paths_frame.grid()
+            self.paths_toggle_button.configure(text="▾  Output & state files")
+
+    def _toggle_spec_section(self) -> None:
+        self._set_spec_collapsed(not self._spec_collapsed)
+
+    def _set_spec_collapsed(self, collapsed: bool) -> None:
+        self._spec_collapsed = collapsed
+        if collapsed:
+            self.spec_body.grid_remove()
+            self.spec_toggle_button.configure(text="▸  Annotation Spec")
+        else:
+            self.spec_body.grid()
+            self.spec_toggle_button.configure(text="▾  Annotation Spec")
 
     def _render_field_rows(self, fields: list[dict[str, Any]]) -> None:
         for child in self.fields_container.winfo_children():
@@ -1127,11 +1185,21 @@ class AnnotatorApp(ctk.CTk):
 
     def _set_default_run_paths(self, folder: Path, *, load_from_state: bool = True) -> None:
         slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", folder.name).strip("_") or "run"
-        runs_dir = Path.cwd() / "runs"
+        # Default: keep results/state next to the data. Fall back to a previous
+        # run's location (the legacy ./runs folder) so existing runs still
+        # resume automatically.
+        in_folder = (folder / f"{slug}_results.jsonl", folder / f"{slug}_state.json")
+        legacy = (
+            Path.cwd() / "runs" / f"{slug}_results.jsonl",
+            Path.cwd() / "runs" / f"{slug}_state.json",
+        )
+        output_path, state_path = in_folder
+        if not in_folder[1].exists() and legacy[1].exists():
+            output_path, state_path = legacy
         if not self.output_file_var.get().strip():
-            self.output_file_var.set(str(runs_dir / f"{slug}_results.jsonl"))
+            self.output_file_var.set(str(output_path))
         if not self.state_file_var.get().strip():
-            self.state_file_var.set(str(runs_dir / f"{slug}_state.json"))
+            self.state_file_var.set(str(state_path))
         if load_from_state:
             self._load_instruction_from_state()
 
@@ -1166,6 +1234,16 @@ class AnnotatorApp(ctk.CTk):
         media_type = state.get("media_type")
         if media_type:
             self.media_type_var.set(media_type)
+
+        # Restore the recursive flag so a previously recursive run re-populates
+        # without the user having to toggle it first. Older state files did not
+        # persist it, so infer it from processed keys (recursive keys are
+        # relative paths that contain "/").
+        recursive = state.get("recursive")
+        if recursive is None:
+            processed = state.get("processed", {})
+            recursive = any("/" in str(key) for key in processed)
+        self.recursive_var.set(bool(recursive))
 
         # Auto-run preview
         self.after(100, self.preview)
@@ -1274,7 +1352,10 @@ class AnnotatorApp(ctk.CTk):
                     self._configure_tree_columns(
                         [f["name"] for f in saved_spec["output_fields"]]
                     )
-                    spec_note = " Spec loaded from a previous run."
+                    # Resuming a known folder: collapse the spec so the user can
+                    # Start right away (expand the header to review/edit it).
+                    self._set_spec_collapsed(True)
+                    spec_note = " Spec loaded from a previous run (section collapsed)."
             self._populate_table(items, state, results)
             processed_count = len(state.get("processed", {}))
             self.status_var.set(
@@ -1377,15 +1458,23 @@ class AnnotatorApp(ctk.CTk):
             messagebox.showerror("Cannot start", str(exc))
             return
 
+        # Auto-approve a proposed/edited spec so a forgotten Approve click does
+        # not block the run. Only fall back to proposing when the editor holds
+        # no usable spec yet (e.g. nothing has been proposed).
         if not self._spec_approved or self.current_spec is None:
-            messagebox.showinfo(
-                "Approve a spec first",
-                "Click 'Propose with Gemini' in the Annotation Spec panel, review "
-                "the rewritten instruction and output fields, then click "
-                "'Approve & Build Table'. Proposing one now…",
-            )
-            self._propose_spec()
-            return
+            spec = self._read_spec_from_editor()
+            if validate_spec(spec, set(csv_columns(paths["labels_csv"]))) is None:
+                self._mark_spec_approved(spec, state, paths["state_file"])
+                self._append_log("Spec auto-approved on Start.")
+            else:
+                messagebox.showinfo(
+                    "Designing a spec first",
+                    "There is no annotation spec yet. Proposing one with Gemini — "
+                    "review the instruction and output fields, then click Start "
+                    "again (Approve is optional).",
+                )
+                self._propose_spec()
+                return
 
         spec = self.current_spec
         self._populate_table(items, state, results)
@@ -1424,6 +1513,7 @@ class AnnotatorApp(ctk.CTk):
                 process_model=DEFAULT_PROCESS_MODEL,
                 rewrite_model=DEFAULT_REWRITE_MODEL,
                 state_path=paths["state_file"],
+                recursive=paths["recursive"],
             )
 
             state["annotation_spec"] = spec
@@ -1643,11 +1733,22 @@ class AnnotatorApp(ctk.CTk):
         """A proposed spec arrived: show it for review (not yet approved)."""
         self.propose_button.configure(state="normal")
         self._spec_approved = False
+        self._set_spec_collapsed(False)  # expand so the proposal is visible
         self._show_spec_in_editor(spec)
         self.status_var.set(
             "Spec proposed — review the instruction and output fields, then "
             "click 'Approve & Build Table'."
         )
+
+    def _mark_spec_approved(
+        self, spec: dict[str, Any], state: dict[str, Any], state_path: Path
+    ) -> None:
+        """Accept *spec*: set it as current, build table columns, persist it."""
+        self.current_spec = spec
+        self._spec_approved = True
+        self._configure_tree_columns([f["name"] for f in spec["output_fields"]])
+        state["annotation_spec"] = spec
+        save_state(state_path, state)
 
     def _approve_spec(self) -> None:
         """Validate the edited spec, build the results table, and save it."""
@@ -1658,20 +1759,14 @@ class AnnotatorApp(ctk.CTk):
             return
 
         spec = self._read_spec_from_editor()
-        columns = csv_columns(paths["labels_csv"])
-        error = validate_spec(spec, set(columns))
+        error = validate_spec(spec, set(csv_columns(paths["labels_csv"])))
         if error is not None:
             messagebox.showerror("Invalid spec", error)
             return
 
-        self.current_spec = spec
-        self._spec_approved = True
-        self._configure_tree_columns([f["name"] for f in spec["output_fields"]])
-
         try:
             state = load_state(paths["state_file"])
-            state["annotation_spec"] = spec
-            save_state(paths["state_file"], state)
+            self._mark_spec_approved(spec, state, paths["state_file"])
             items = self._load_items(paths)
             results = self._load_results(paths["output_file"])
             self._populate_table(items, state, results)
