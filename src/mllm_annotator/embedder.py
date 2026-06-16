@@ -7,10 +7,12 @@ supports resuming an interrupted run by skipping already-embedded files.
 
 Each JSONL record::
 
-    {"filename": "relative/path.wav", "label": "cough", "embedding": [...]}
+    {"filename": "relative/path.wav", "row": {"manual_label": "cough", ...},
+     "embedding": [...]}
 
-Use ``visualize_embeddings()`` to project the saved embeddings to 2-D via
-UMAP and get back a matplotlib Figure for display.
+``row`` holds the matching CSV columns (empty when no CSV); any of them can be
+chosen to color the projection. Use ``visualize_embeddings()`` to project the
+saved embeddings to 2-D via UMAP and get back a matplotlib Figure for display.
 """
 
 from __future__ import annotations
@@ -85,6 +87,7 @@ class EmbedSkipped(Exception):
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def make_embed_client() -> Any:
+    """Construct a google-genai client for embedding, using the configured key."""
     try:
         from google import genai
     except ImportError as exc:
@@ -95,6 +98,7 @@ def make_embed_client() -> Any:
 
 
 def discover_files(folder: Path, media_type: str, recursive: bool) -> list[Path]:
+    """Return embeddable files of *media_type* in *folder*, sorted by key."""
     extensions = ALL_AUDIO_EXTENSIONS if media_type == "audio" else ALL_IMAGE_EXTENSIONS
     iterator = folder.rglob("*") if recursive else folder.iterdir()
     files = [p for p in iterator if p.is_file() and p.suffix.lower() in extensions]
@@ -102,10 +106,12 @@ def discover_files(folder: Path, media_type: str, recursive: bool) -> list[Path]
 
 
 def file_key(path: Path, folder: Path, recursive: bool) -> str:
+    """Return the stable key for *path*: relative POSIX path if recursive, else name."""
     return path.relative_to(folder).as_posix() if recursive else path.name
 
 
 def ffmpeg_available() -> bool:
+    """Return True if an ``ffmpeg`` binary is callable on the PATH."""
     try:
         subprocess.run(
             ["ffmpeg", "-version"],
@@ -227,29 +233,33 @@ def load_embeddings_jsonl(path: Path) -> dict[str, dict[str, Any]]:
     return load_jsonl_by_filename(path)
 
 
-def load_labels_lenient(labels_csv: Path, keys: set[str]) -> dict[str, str]:
-    """Best-effort label loader for embeddings.
+def load_rows_lenient(labels_csv: Path, keys: set[str]) -> dict[str, dict[str, str]]:
+    """Best-effort multi-column label loader for embeddings.
 
-    Reads a ``filename,label`` CSV and returns labels only for filenames that
-    match a discovered file. Unlike :func:`gemini_annotator.load_labels`, an
-    imperfect CSV is not fatal: unmatched rows are ignored and files without a
-    row simply stay unlabeled.
+    Reads a CSV whose only required column is ``filename`` and returns
+    ``{filename: {column: value}}`` for filenames that match a discovered file.
+    Unlike :func:`mllm_annotator.core.load_rows`, an imperfect CSV is not fatal:
+    unmatched rows are ignored and files without a row stay unlabeled. Any
+    non-filename column can later be chosen to color the UMAP projection.
     """
     if not labels_csv.exists() or not labels_csv.is_file():
         return {}
-    labels: dict[str, str] = {}
+    rows: dict[str, dict[str, str]] = {}
     with labels_csv.open("r", newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
-        if {"filename", "label"} - set(reader.fieldnames or []):
+        fieldnames = list(reader.fieldnames or [])
+        if "filename" not in fieldnames:
             return {}
+        columns = [c for c in fieldnames if c != "filename"]
         for row in reader:
             filename = (row.get("filename") or "").strip()
             if filename in keys:
-                labels[filename] = row.get("label") or ""
-    return labels
+                rows[filename] = {c: (row.get(c) or "") for c in columns}
+    return rows
 
 
 def append_embedding_jsonl(path: Path, record: dict[str, Any]) -> None:
+    """Append one embedding record as a line to *path* (creating parents)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -267,11 +277,14 @@ def save_umap_coords(
     records: list[dict[str, Any]],
     coords: "numpy.ndarray",  # type: ignore[name-defined]  # noqa: F821
 ) -> None:
-    """Persist UMAP 2-D coordinates alongside filenames and labels."""
+    """Persist UMAP 2-D coordinates alongside filenames.
+
+    Coloring is applied dynamically from each record's metadata at draw time,
+    so only the coordinates (keyed by filename order) are cached here.
+    """
     data = [
         {
             "filename": r.get("filename", ""),
-            "label": r.get("label"),
             "x": float(coords[i, 0]),
             "y": float(coords[i, 1]),
         }
@@ -291,17 +304,37 @@ def load_umap_coords(cache_path: Path) -> list[dict[str, Any]] | None:
         return None
 
 
+def record_color_value(record: dict[str, Any], color_by: str | None) -> str:
+    """Return the value used to color *record*, for the chosen column.
+
+    Reads ``record["row"][color_by]`` for the new multi-column format and falls
+    back to a legacy top-level ``record["label"]`` when present. Returns an
+    empty string when there is nothing to color by.
+    """
+    row = record.get("row")
+    if color_by and isinstance(row, dict):
+        return (row.get(color_by) or "").strip()
+    if not color_by and "label" in record:
+        return (record.get("label") or "").strip()
+    return ""
+
+
 def visualize_embeddings(
     records: list[dict[str, Any]],
     *,
+    color_by: str | None = None,
     cache_path: Path | None = None,
     umap_random_state: int = 42,
 ) -> "matplotlib.figure.Figure":  # type: ignore[name-defined]  # noqa: F821
     """Project *records* to 2-D UMAP and return a matplotlib Figure.
 
+    Points are colored by ``record["row"][color_by]`` (the chosen CSV column);
+    when *color_by* is None there is a single, uncolored group.
+
     If *cache_path* is provided and a valid cache exists with the same number
-    of points, the cached coordinates are reused (no UMAP recomputation).
-    New coordinates are saved to *cache_path* after computation.
+    of points, the cached coordinates are reused (no UMAP recomputation), so
+    switching the color column is cheap. New coordinates are saved to
+    *cache_path* after computation.
 
     The returned figure carries a ``_hover_artists`` attribute: a list of
     ``(PathCollection, [filename, ...])`` pairs, so a GUI can map a hovered
@@ -312,7 +345,7 @@ def visualize_embeddings(
     from matplotlib.figure import Figure
 
     filenames = [r.get("filename", "") for r in records]
-    labels = [r.get("label") or "" for r in records]
+    labels = [record_color_value(r, color_by) for r in records]
     n = len(records)
 
     # Try loading cached coords (avoids expensive UMAP + numba JIT)
@@ -338,8 +371,10 @@ def visualize_embeddings(
             save_umap_coords(cache_path, records, coords)
 
     unique_labels = sorted(set(labels))
+    # tab20 is a qualitative palette; index it discretely (wrapping past 20) so
+    # categories get distinct swatches instead of an interpolated gradient.
     cmap = matplotlib.colormaps["tab20"]
-    color_map = {lbl: cmap(i / max(len(unique_labels) - 1, 1)) for i, lbl in enumerate(unique_labels)}
+    color_map = {lbl: cmap(i % 20) for i, lbl in enumerate(unique_labels)}
 
     # Build the figure without pyplot so it is not tracked in global state
     # (no leak across repeated visualizations, and safe to build off-thread).
@@ -354,21 +389,29 @@ def visualize_embeddings(
             coords[mask, 1],
             s=22,
             color=color_map[lbl],
-            label=lbl if lbl else "(no label)",
+            label=lbl if lbl else "(no value)",
             alpha=0.85,
         )
         hover_artists.append((scatter, [filenames[i] for i in mask]))
 
     ax.set_xlabel("UMAP-1")
     ax.set_ylabel("UMAP-2")
-    ax.set_title("Gemini Embedding Projection (2-D UMAP)")
+    title = "Gemini Embedding Projection (2-D UMAP)"
+    if color_by:
+        title += f" — colored by {color_by}"
+    ax.set_title(title)
 
-    if unique_labels != [""]:
-        ax.legend(
-            loc="best",
-            fontsize=8,
-            markerscale=1.5,
-            framealpha=0.6,
+    # Show a legend only when it is actually useful: there is more than one
+    # group, the values are not all empty, and there are few enough to fit.
+    meaningful = [lbl for lbl in unique_labels if lbl]
+    if meaningful and len(unique_labels) > 1 and len(unique_labels) <= 20:
+        ax.legend(loc="best", fontsize=8, markerscale=1.5, framealpha=0.6)
+    elif len(unique_labels) > 20:
+        ax.text(
+            0.99, 0.01,
+            f"{len(unique_labels)} distinct values (legend hidden)",
+            transform=ax.transAxes, ha="right", va="bottom",
+            fontsize=8, color="gray",
         )
 
     fig._hover_artists = hover_artists  # type: ignore[attr-defined]

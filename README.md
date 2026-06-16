@@ -113,7 +113,10 @@ Then **Start / Resume** processes the files using the approved spec, updating
 each row as Gemini responses arrive and writing the same JSONL result/state
 files as the CLI. Resuming a previous run loads and re-uses its stored spec
 automatically. A second tab embeds the media and shows an interactive 2-D
-UMAP projection (zoom/pan toolbar, hover a point for its file name).
+UMAP projection (zoom/pan toolbar, hover a point for its file name). If you
+provide a CSV, a "Color by" dropdown lets you color the points by any of its
+columns; switching columns re-colors instantly using cached coordinates.
+Embeddings are written next to the data as `{folder}_embeddings.jsonl`.
 
 ## CSV format
 
@@ -134,10 +137,12 @@ for example `speaker_a/audio_001.wav`.
 
 ## Resume behavior
 
-By default, results are appended to `runs/results.jsonl` and progress is saved
-in `runs/state.json`. If the daily limit is reached or the API returns a
-quota/rate limit, run the same command again later or the next day — already
-processed files are skipped.
+On the CLI, results default to `runs/results.jsonl` and progress to
+`runs/state.json` (override with `--output-file` / `--state-file`). The GUI
+instead defaults both next to the data folder (`{folder}_results.jsonl` /
+`{folder}_state.json`). Either way, if the daily limit is reached or the API
+returns a quota/rate limit, run the same command again later or the next day —
+already processed files are skipped.
 
 On the first run, `gemini-3.5-flash` designs an **annotation spec** from your
 instruction and any CSV columns: a rewritten instruction, the columns to pass

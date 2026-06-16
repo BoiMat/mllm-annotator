@@ -53,7 +53,7 @@ from .embedder import (
     embed_file,
     file_key,
     load_embeddings_jsonl,
-    load_labels_lenient,
+    load_rows_lenient,
     make_embed_client,
     umap_cache_path,
     visualize_embeddings,
@@ -64,7 +64,19 @@ ctk.set_default_color_theme("blue")
 
 
 class AnnotatorApp(ctk.CTk):
+    """Desktop GUI for the annotator, with two tabs.
+
+    The **Annotate** tab drives a run in stages: pick inputs, let Gemini propose
+    an annotation spec (rewritten instruction + output fields), optionally edit
+    and approve it, then Start/Resume — which streams results into a dynamic
+    table backed by the same JSONL files as the CLI. The **Embed & Visualize**
+    tab embeds the media and shows an interactive 2-D UMAP projection, colorable
+    by any CSV column. Long work runs on background threads that post events to
+    per-tab queues drained by ``after``-scheduled pollers on the main thread.
+    """
+
     def __init__(self) -> None:
+        """Set up window state, build both tabs, and start the event pollers."""
         super().__init__()
         self.title("mLLM Annotator")
         self.geometry("1280x880")
@@ -88,6 +100,7 @@ class AnnotatorApp(ctk.CTk):
         self.embed_labels_csv_var = tk.StringVar()
         self.embed_media_type_var = tk.StringVar(value="audio")
         self.embed_recursive_var = tk.BooleanVar(value=False)
+        self.embed_color_by_var = tk.StringVar(value="(none)")
         self.embed_output_var = tk.StringVar()
         self.embed_progress_var = tk.DoubleVar(value=0)
         self.embed_status_var = tk.StringVar(value="Choose a folder to embed.")
@@ -154,6 +167,7 @@ class AnnotatorApp(ctk.CTk):
         )
 
     def _build_layout(self) -> None:
+        """Build the persistent top bar (API key) and the two-tab view."""
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
 
@@ -180,6 +194,7 @@ class AnnotatorApp(ctk.CTk):
         self._build_embed_tab(self.tabview.tab("Embed & Visualize"))
 
     def _build_annotate_tab(self, parent: ctk.CTkFrame) -> None:
+        """Assemble the Annotate tab: inputs, spec panel, results table, log."""
         parent.columnconfigure(0, weight=1)
         parent.rowconfigure(0, weight=1)
 
@@ -206,6 +221,7 @@ class AnnotatorApp(ctk.CTk):
         self._build_log(scroll)
 
     def _build_embed_tab(self, parent: ctk.CTkFrame) -> None:
+        """Assemble the Embed & Visualize tab: inputs, UMAP plot panel, log."""
         parent.columnconfigure(0, weight=1)
         parent.rowconfigure(0, weight=1)
 
@@ -324,11 +340,20 @@ class AnnotatorApp(ctk.CTk):
             viz_header, text="2-D UMAP Projection",
             font=ctk.CTkFont(size=13, weight="bold"),
         ).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
+            viz_header, text="Color by:", font=ctk.CTkFont(size=12),
+        ).grid(row=0, column=1, sticky="e", padx=(0, 6))
+        self.embed_color_menu = ctk.CTkOptionMenu(
+            viz_header, width=150, values=["(none)"],
+            variable=self.embed_color_by_var,
+            command=self._embed_on_color_change,
+        )
+        self.embed_color_menu.grid(row=0, column=2, sticky="e", padx=(0, 8))
         self.visualize_btn = ctk.CTkButton(
             viz_header, text="Visualize", width=100,
             command=self._embed_visualize,
         )
-        self.visualize_btn.grid(row=0, column=1, sticky="e")
+        self.visualize_btn.grid(row=0, column=3, sticky="e")
 
         # Placeholder frame where the matplotlib canvas will be embedded
         self.embed_plot_frame = ctk.CTkFrame(viz_panel, fg_color="transparent", height=480)
@@ -352,6 +377,7 @@ class AnnotatorApp(ctk.CTk):
     # ── Embed tab helpers ────────────────────────────────────────────────────
 
     def _embed_browse_folder(self) -> None:
+        """Pick the data folder, set defaults, and show any existing plot."""
         folder = filedialog.askdirectory(title="Choose data folder for embedding")
         if folder:
             self.embed_folder_var.set(folder)
@@ -360,14 +386,17 @@ class AnnotatorApp(ctk.CTk):
             self._embed_try_load_existing()
 
     def _embed_browse_csv(self) -> None:
+        """Pick a labels CSV and refresh the 'Color by' choices from its header."""
         path = filedialog.askopenfilename(
             title="Choose labels CSV",
             filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
         )
         if path:
             self.embed_labels_csv_var.set(path)
+            self._embed_refresh_color_columns()
 
     def _embed_browse_output(self) -> None:
+        """Pick the embeddings JSONL output path."""
         path = filedialog.asksaveasfilename(
             title="Choose embeddings JSONL output",
             defaultextension=".jsonl",
@@ -377,13 +406,16 @@ class AnnotatorApp(ctk.CTk):
             self.embed_output_var.set(path)
 
     def _embed_set_default_output(self, folder: Path) -> None:
+        """Default the embeddings JSONL path next to the data, if unset."""
         if not self.embed_output_var.get().strip():
             slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", folder.name).strip("_") or "run"
-            self.embed_output_var.set(str(Path.cwd() / "runs" / f"{slug}_embeddings.jsonl"))
+            # Keep embeddings next to the data (matches the annotate tab).
+            self.embed_output_var.set(str(folder / f"{slug}_embeddings.jsonl"))
 
     def _embed_auto_detect_labels(self, folder: Path) -> None:
         """Auto-populate labels CSV if a .csv file exists in or beside the folder."""
         if self.embed_labels_csv_var.get().strip():
+            self._embed_refresh_color_columns()
             return
         # Look for a CSV in the folder or its parent with common names
         candidates = [
@@ -395,11 +427,55 @@ class AnnotatorApp(ctk.CTk):
         for candidate in candidates:
             if candidate.exists() and candidate.is_file():
                 self.embed_labels_csv_var.set(str(candidate))
+                self._embed_refresh_color_columns()
                 return
         # Fallback: any single CSV in the folder
         csvs = [p for p in folder.iterdir() if p.suffix.lower() == ".csv"]
         if len(csvs) == 1:
             self.embed_labels_csv_var.set(str(csvs[0]))
+            self._embed_refresh_color_columns()
+
+    def _embed_refresh_color_columns(self) -> None:
+        """Populate the 'Color by' dropdown from the CSV header or embeddings."""
+        columns: list[str] = []
+        csv_str = self.embed_labels_csv_var.get().strip()
+        if csv_str:
+            try:
+                columns = csv_columns(Path(csv_str).expanduser())
+            except Exception:  # noqa: BLE001 - a bad CSV just yields no columns.
+                columns = []
+        if not columns:
+            # Fall back to columns stored in already-embedded records.
+            output_str = self.embed_output_var.get().strip()
+            if output_str:
+                output_file = Path(output_str).expanduser()
+                if output_file.exists():
+                    try:
+                        for record in load_embeddings_jsonl(output_file).values():
+                            row = record.get("row")
+                            if isinstance(row, dict):
+                                for key in row:
+                                    if key not in columns:
+                                        columns.append(key)
+                    except Exception:  # noqa: BLE001
+                        columns = []
+        values = ["(none)", *columns]
+        self.embed_color_menu.configure(values=values)
+        current = self.embed_color_by_var.get()
+        # Prefer the first real column so a plot is colored by default; only
+        # upgrade the placeholder or an invalid selection (an explicitly chosen
+        # real column is left alone across refreshes).
+        if columns and (current == "(none)" or current not in values):
+            self.embed_color_by_var.set(columns[0])
+        elif current not in values:
+            self.embed_color_by_var.set("(none)")
+
+    def _embed_on_color_change(self, _value: str | None = None) -> None:
+        """Re-render the plot with the newly chosen color column, if one exists."""
+        # Cheap because cached UMAP coords are reused — only the grouping changes.
+        output_str = self.embed_output_var.get().strip()
+        if output_str and Path(output_str).expanduser().exists():
+            self._embed_visualize()
 
     def _embed_try_load_existing(self) -> None:
         """If embeddings already exist for the selected folder, show the UMAP plot."""
@@ -411,6 +487,7 @@ class AnnotatorApp(ctk.CTk):
             return
         try:
             records = load_embeddings_jsonl(output_file)
+            self._embed_refresh_color_columns()
             if len(records) >= 4:
                 count = len(records)
                 self.embed_status_var.set(
@@ -425,6 +502,7 @@ class AnnotatorApp(ctk.CTk):
             pass
 
     def _embed_append_log(self, message: str) -> None:
+        """Append a line to the Embed tab's log box."""
         self.embed_log_text.configure(state="normal")
         current = self.embed_log_text.get("1.0", "end").strip()
         next_text = f"{current}\n{message}".strip() if current else message
@@ -434,6 +512,7 @@ class AnnotatorApp(ctk.CTk):
         self.embed_log_text.configure(state="disabled")
 
     def _embed_start(self) -> None:
+        """Validate inputs and launch the background embedding worker."""
         if self.embed_worker_thread and self.embed_worker_thread.is_alive():
             return
         if not self._require_api_key():
@@ -474,6 +553,7 @@ class AnnotatorApp(ctk.CTk):
         self.embed_worker_thread.start()
 
     def _embed_stop(self) -> None:
+        """Request the embedding worker to stop after the current file."""
         self.embed_stop_event.set()
         self.embed_status_var.set("Stop requested. Finishing current file…")
 
@@ -485,22 +565,24 @@ class AnnotatorApp(ctk.CTk):
         labels_csv: Path | None,
         output_file: Path,
     ) -> None:
+        """Background thread: embed pending files, posting events to the queue."""
         try:
             files = discover_files(folder, media_type, recursive)
             if not files:
                 self.embed_event_queue.put(("done", f"No {media_type} files found in {folder}."))
                 return
 
-            # Load labels if a CSV is provided (optional, best-effort: unmatched
-            # rows are ignored and unmatched files stay unlabeled).
-            labels: dict[str, str] = {}
+            # Load CSV metadata if provided (optional, best-effort: unmatched
+            # rows are ignored and unmatched files stay unlabeled). Every
+            # non-filename column is kept so any can later color the plot.
+            rows: dict[str, dict[str, str]] = {}
             if labels_csv:
                 keys = {file_key(p, folder, recursive) for p in files}
-                labels = load_labels_lenient(labels_csv, keys)
-                if len(labels) < len(keys):
+                rows = load_rows_lenient(labels_csv, keys)
+                if len(rows) < len(keys):
                     self.embed_event_queue.put((
                         "log",
-                        f"Labels CSV matched {len(labels)}/{len(keys)} file(s); "
+                        f"Labels CSV matched {len(rows)}/{len(keys)} file(s); "
                         "unmatched files will be unlabeled.",
                     ))
 
@@ -541,7 +623,7 @@ class AnnotatorApp(ctk.CTk):
 
                 record = {
                     "filename": key,
-                    "label": labels.get(key),
+                    "row": rows.get(key, {}),
                     "embedding": vector,
                 }
                 append_embedding_jsonl(output_file, record)
@@ -552,6 +634,7 @@ class AnnotatorApp(ctk.CTk):
             self.embed_event_queue.put(("error", str(exc)))
 
     def _embed_visualize(self) -> None:
+        """Kick off a background UMAP projection of the saved embeddings."""
         output_str = self.embed_output_var.get().strip()
         if not output_str:
             messagebox.showerror("Visualize", "No output JSONL file selected.")
@@ -561,17 +644,20 @@ class AnnotatorApp(ctk.CTk):
             messagebox.showerror("Visualize", f"File not found: {output_file}")
             return
 
+        color_choice = self.embed_color_by_var.get()
+        color_by = None if color_choice in ("", "(none)") else color_choice
+
         self.embed_status_var.set("Running UMAP projection…")
         self.visualize_btn.configure(state="disabled")
         self.update_idletasks()
 
         threading.Thread(
             target=self._embed_visualize_worker,
-            args=(output_file,),
+            args=(output_file, color_by),
             daemon=True,
         ).start()
 
-    def _embed_visualize_worker(self, output_file: Path) -> None:
+    def _embed_visualize_worker(self, output_file: Path, color_by: str | None) -> None:
         """Run UMAP in background thread and post result to event queue."""
         try:
             records = list(load_embeddings_jsonl(output_file).values())
@@ -581,13 +667,14 @@ class AnnotatorApp(ctk.CTk):
                 return
 
             cache = umap_cache_path(output_file)
-            fig = visualize_embeddings(records, cache_path=cache)
+            fig = visualize_embeddings(records, color_by=color_by, cache_path=cache)
             self.embed_event_queue.put(("viz_done", fig))
         except Exception as exc:
             self.embed_event_queue.put(("log", f"Visualization failed: {exc}"))
             self.embed_event_queue.put(("viz_done", None))
 
     def _embed_poll_events(self) -> None:
+        """Drain the Embed tab's event queue on the main thread (re-armed via after)."""
         try:
             while True:
                 kind, payload = self.embed_event_queue.get_nowait()
@@ -690,9 +777,12 @@ class AnnotatorApp(ctk.CTk):
         canvas.mpl_connect("motion_notify_event", on_move)
 
     def _embed_finish_worker(self) -> None:
+        """Re-enable controls, refresh color columns, and auto-visualize."""
         self.embed_start_btn.configure(state="normal")
         self.embed_stop_btn.configure(state="disabled")
-        # Auto-visualize if there's an output file with enough records
+        # Refresh the color columns (freshly embedded records carry metadata),
+        # then auto-visualize if there's an output file with enough records.
+        self._embed_refresh_color_columns()
         output_str = self.embed_output_var.get().strip()
         if output_str:
             output_file = Path(output_str).expanduser().resolve()
@@ -700,6 +790,7 @@ class AnnotatorApp(ctk.CTk):
                 self.after(200, self._embed_visualize)
 
     def _build_inputs(self, parent: ctk.CTkFrame) -> None:
+        """Build the inputs panel: folder, CSV, options, collapsible paths, instruction."""
         panel = ctk.CTkFrame(parent, corner_radius=10)
         panel.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 10))
         panel.columnconfigure(1, weight=1)
@@ -826,6 +917,7 @@ class AnnotatorApp(ctk.CTk):
         self.preview_button.grid(row=0, column=0, padx=(0, 8))
 
     def _build_spec(self, parent: ctk.CTkFrame) -> None:
+        """Build the Annotation Spec panel: collapsible editor + run controls."""
         panel = ctk.CTkFrame(parent, corner_radius=10)
         panel.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 10))
         panel.columnconfigure(0, weight=1)
@@ -983,6 +1075,7 @@ class AnnotatorApp(ctk.CTk):
             inner.bind(sequence, handler)
 
     def _toggle_paths_section(self) -> None:
+        """Show/hide the output & state file rows."""
         self._paths_collapsed = not self._paths_collapsed
         if self._paths_collapsed:
             self.paths_frame.grid_remove()
@@ -992,9 +1085,11 @@ class AnnotatorApp(ctk.CTk):
             self.paths_toggle_button.configure(text="▾  Output & state files")
 
     def _toggle_spec_section(self) -> None:
+        """Toggle the collapsible Annotation Spec body."""
         self._set_spec_collapsed(not self._spec_collapsed)
 
     def _set_spec_collapsed(self, collapsed: bool) -> None:
+        """Collapse or expand the spec body and update the chevron label."""
         self._spec_collapsed = collapsed
         if collapsed:
             self.spec_body.grid_remove()
@@ -1004,6 +1099,7 @@ class AnnotatorApp(ctk.CTk):
             self.spec_toggle_button.configure(text="▾  Annotation Spec")
 
     def _render_field_rows(self, fields: list[dict[str, Any]]) -> None:
+        """Replace the output-field editor rows with one row per field in *fields*."""
         for child in self.fields_container.winfo_children():
             child.destroy()
         self._field_rows.clear()
@@ -1011,6 +1107,7 @@ class AnnotatorApp(ctk.CTk):
             self._add_field_row(field_def)
 
     def _add_field_row(self, field_def: dict[str, Any] | None = None) -> None:
+        """Append one editable output-field row (name/type/values/description)."""
         field_def = field_def or {"name": "", "type": "string", "description": ""}
         row = ctk.CTkFrame(self.fields_container, fg_color="transparent")
         row.grid(sticky="ew", pady=2)
@@ -1050,11 +1147,13 @@ class AnnotatorApp(ctk.CTk):
         self._field_rows.append(record)
 
     def _remove_field_row(self, record: dict[str, Any]) -> None:
+        """Delete one output-field row from the editor."""
         record["frame"].destroy()
         if record in self._field_rows:
             self._field_rows.remove(record)
 
     def _read_spec_from_editor(self) -> dict[str, Any]:
+        """Build a spec dict from the editor widgets (instruction + output fields)."""
         instruction = self.spec_instruction_text.get("1.0", "end").strip()
         output_fields: list[dict[str, Any]] = []
         for record in self._field_rows:
@@ -1080,6 +1179,7 @@ class AnnotatorApp(ctk.CTk):
         }
 
     def _show_spec_in_editor(self, spec: dict[str, Any]) -> None:
+        """Populate the editor widgets (instruction, columns, fields) from *spec*."""
         self._proposed_input_columns = spec.get("input_columns", []) or []
         self.spec_instruction_text.delete("1.0", "end")
         self.spec_instruction_text.insert("1.0", spec.get("instruction", ""))
@@ -1090,6 +1190,7 @@ class AnnotatorApp(ctk.CTk):
         self._render_field_rows(spec.get("output_fields", []) or [])
 
     def _build_table(self, parent: ctk.CTkFrame) -> None:
+        """Build the results Treeview (columns are configured dynamically later)."""
         panel = ctk.CTkFrame(parent, corner_radius=10)
         panel.grid(row=3, column=0, sticky="nsew", padx=20, pady=(0, 10))
         panel.columnconfigure(0, weight=1)
@@ -1123,6 +1224,7 @@ class AnnotatorApp(ctk.CTk):
         self._configure_tree_columns([f["name"] for f in DEFAULT_OUTPUT_FIELDS])
 
     def _configure_tree_columns(self, output_field_names: list[str]) -> None:
+        """Rebuild the table columns as status + filename + fields + parse_error."""
         columns = ["status", "filename", *output_field_names, "parse_error"]
         self.tree_columns = tuple(columns)
         self.tree.configure(columns=columns)
@@ -1141,6 +1243,7 @@ class AnnotatorApp(ctk.CTk):
             self.tree.column(col, width=width, minwidth=60, stretch=True, anchor=anchor)
 
     def _build_log(self, parent: ctk.CTkFrame) -> None:
+        """Build the bottom 'Selected Result / Log' panel."""
         panel = ctk.CTkFrame(parent, corner_radius=10)
         panel.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 20))
         panel.columnconfigure(0, weight=1)
@@ -1152,12 +1255,14 @@ class AnnotatorApp(ctk.CTk):
         self._bind_local_scroll(self.detail_text)
 
     def _browse_folder(self) -> None:
+        """Pick the data folder and seed default run paths (loading prior state)."""
         folder = filedialog.askdirectory(title="Choose data folder")
         if folder:
             self.input_folder_var.set(folder)
             self._set_default_run_paths(Path(folder))
 
     def _browse_csv(self) -> None:
+        """Pick the labels CSV for the annotate run."""
         path = filedialog.askopenfilename(
             title="Choose labels CSV",
             filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
@@ -1166,6 +1271,7 @@ class AnnotatorApp(ctk.CTk):
             self.labels_csv_var.set(path)
 
     def _browse_output(self) -> None:
+        """Pick the results JSONL output path."""
         path = filedialog.asksaveasfilename(
             title="Choose output JSONL file",
             defaultextension=".jsonl",
@@ -1175,6 +1281,7 @@ class AnnotatorApp(ctk.CTk):
             self.output_file_var.set(path)
 
     def _browse_state(self) -> None:
+        """Pick the JSON state file path."""
         path = filedialog.asksaveasfilename(
             title="Choose state JSON file",
             defaultextension=".json",
@@ -1184,6 +1291,7 @@ class AnnotatorApp(ctk.CTk):
             self.state_file_var.set(path)
 
     def _set_default_run_paths(self, folder: Path, *, load_from_state: bool = True) -> None:
+        """Seed output/state paths for *folder* and optionally restore prior settings."""
         slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", folder.name).strip("_") or "run"
         # Default: keep results/state next to the data. Fall back to a previous
         # run's location (the legacy ./runs folder) so existing runs still
@@ -1249,12 +1357,14 @@ class AnnotatorApp(ctk.CTk):
         self.after(100, self.preview)
 
     def _set_text(self, widget: ctk.CTkTextbox, value: str) -> None:
+        """Replace a read-only textbox's contents with *value*."""
         widget.configure(state="normal")
         widget.delete("1.0", "end")
         widget.insert("1.0", value)
         widget.configure(state="disabled")
 
     def _append_log(self, message: str) -> None:
+        """Append a line to the annotate tab's detail/log box."""
         self.detail_text.configure(state="normal")
         current = self.detail_text.get("1.0", "end").strip()
         next_text = f"{current}\n{message}".strip() if current else message
@@ -1264,9 +1374,11 @@ class AnnotatorApp(ctk.CTk):
         self.detail_text.configure(state="disabled")
 
     def _instruction(self) -> str:
+        """Return the trimmed text from the instruction box."""
         return self.instruction_text.get("1.0", "end").strip()
 
     def _paths(self, *, require_instruction: bool) -> dict[str, Any]:
+        """Collect and validate all run inputs from the widgets into a dict."""
         input_folder = Path(self.input_folder_var.get().strip()).expanduser()
         if not self.output_file_var.get().strip():
             self._set_default_run_paths(input_folder, load_from_state=False)
@@ -1295,6 +1407,7 @@ class AnnotatorApp(ctk.CTk):
         }
 
     def _parse_positive_int(self, value: str, name: str) -> int:
+        """Parse *value* as an int ≥ 1, raising ConfigError otherwise."""
         try:
             parsed = int(value)
         except ValueError as exc:
@@ -1304,6 +1417,7 @@ class AnnotatorApp(ctk.CTk):
         return parsed
 
     def _parse_nonnegative_int(self, value: str, name: str) -> int:
+        """Parse *value* as an int ≥ 0, raising ConfigError otherwise."""
         try:
             parsed = int(value)
         except ValueError as exc:
@@ -1313,6 +1427,7 @@ class AnnotatorApp(ctk.CTk):
         return parsed
 
     def _load_items(self, paths: dict[str, Any]) -> list[MediaItem]:
+        """Discover media files and pair each with its CSV row (raises if none)."""
         media_paths = discover_media(
             paths["input_folder"], paths["media_type"], paths["recursive"]
         )
@@ -1331,9 +1446,11 @@ class AnnotatorApp(ctk.CTk):
         ]
 
     def _load_results(self, output_file: Path) -> dict[str, dict[str, Any]]:
+        """Return previously written results keyed by filename."""
         return load_jsonl_by_filename(output_file)
 
     def preview(self) -> None:
+        """Load files + prior state into the table (and spec, on resume)."""
         try:
             paths = self._paths(require_instruction=False)
             items = self._load_items(paths)
@@ -1370,6 +1487,7 @@ class AnnotatorApp(ctk.CTk):
         state: dict[str, Any],
         results: dict[str, dict[str, Any]],
     ) -> None:
+        """Fill the table: one row per item, with any existing result values."""
         self.tree.delete(*self.tree.get_children())
         self.row_payloads.clear()
         processed = state.get("processed", {})
@@ -1409,6 +1527,7 @@ class AnnotatorApp(ctk.CTk):
         return "break"
 
     def _show_selected_details(self, _event: object | None = None) -> None:
+        """Show the selected row's full result record as JSON in the detail box."""
         selected = self.tree.selection()
         if not selected:
             return
@@ -1419,6 +1538,7 @@ class AnnotatorApp(ctk.CTk):
         )
 
     def _set_row_status(self, key: str, status: str) -> None:
+        """Update only the Status cell of the row identified by *key*."""
         if not self.tree.exists(key):
             return
         values = list(self.tree.item(key, "values"))
@@ -1428,6 +1548,7 @@ class AnnotatorApp(ctk.CTk):
             self.tree.see(key)
 
     def _set_row_result(self, key: str, result: dict[str, Any]) -> None:
+        """Fill a row's field cells from a completed *result* record."""
         if not self.tree.exists(key):
             return
         response = result.get("response") or {}
@@ -1445,6 +1566,7 @@ class AnnotatorApp(ctk.CTk):
         self.tree.see(key)
 
     def start(self) -> None:
+        """Auto-approve the spec if needed, then launch the annotation worker."""
         if self.worker_thread and self.worker_thread.is_alive():
             return
         if not self._require_api_key():
@@ -1495,12 +1617,14 @@ class AnnotatorApp(ctk.CTk):
         self.worker_thread.start()
 
     def stop(self) -> None:
+        """Request the annotation worker to stop after the current file."""
         self.stop_event.set()
         self.status_var.set("Stop requested. Waiting for the current file to finish.")
 
     def _worker(
         self, paths: dict[str, Any], items: list[MediaItem], spec: dict[str, Any]
     ) -> None:
+        """Background thread: annotate pending files with *spec*, posting events."""
         try:
             client = make_client()
             state = load_state(paths["state_file"])
@@ -1637,6 +1761,7 @@ class AnnotatorApp(ctk.CTk):
         columns: list[str],
         sample_rows: list[dict[str, str]],
     ) -> None:
+        """Background thread: design a spec and post it (or an error) to the queue."""
         try:
             client = make_client()
             spec = self._design_spec_with_fallback(client, paths, columns, sample_rows)
@@ -1653,6 +1778,7 @@ class AnnotatorApp(ctk.CTk):
         columns: list[str],
         sample_rows: list[dict[str, str]],
     ) -> dict[str, Any]:
+        """Design a spec, trying the rewrite then process model, then a default."""
         for model in (DEFAULT_REWRITE_MODEL, DEFAULT_PROCESS_MODEL):
             self.event_queue.put((
                 "status", f"Designing annotation spec with {model}...",
@@ -1688,6 +1814,7 @@ class AnnotatorApp(ctk.CTk):
         return default_spec(paths["instruction"], columns)
 
     def _poll_events(self) -> None:
+        """Drain the annotate tab's event queue on the main thread (re-armed via after)."""
         try:
             while True:
                 kind, payload = self.event_queue.get_nowait()
@@ -1725,6 +1852,7 @@ class AnnotatorApp(ctk.CTk):
         self.after(100, self._poll_events)
 
     def _finish_worker(self) -> None:
+        """Re-enable the annotate action buttons after a run ends."""
         self.start_button.configure(state="normal")
         self.preview_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
@@ -1825,6 +1953,7 @@ class AnnotatorApp(ctk.CTk):
         win.after(200, lambda: win.winfo_exists() and win.grab_set())
 
     def _build_backend_row(self, parent: ctk.CTkToplevel, backend) -> None:
+        """Build one backend's key row (entry, Show, Save, Clear, status)."""
         frame = ctk.CTkFrame(parent, corner_radius=8)
         frame.pack(padx=18, pady=6, fill="x")
         frame.columnconfigure(0, weight=1)

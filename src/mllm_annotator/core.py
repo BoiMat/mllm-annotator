@@ -1,5 +1,20 @@
 #!/usr/bin/env python3
-"""Resumable Gemini media annotator for image/audio folders."""
+"""Resumable Gemini media annotator for folders of audio or image files.
+
+This module is the engine shared by the CLI (:func:`main`) and the GUI. The
+high-level flow is:
+
+1. Discover media files and (optionally) load a metadata CSV (:func:`load_rows`).
+2. Design an *annotation spec* once per run — a rewritten instruction, which CSV
+   columns to pass, and the output fields — via :func:`design_annotation_spec`,
+   then persist it in the state file so resumes stay consistent.
+3. Annotate each file with the per-file structured prompt
+   (:func:`output_prompt`) and the spec's compiled JSON schema
+   (:func:`compile_output_schema`), appending one record per file to a JSONL.
+
+Progress lives in a JSON state file so an interrupted or rate-limited run can be
+resumed by re-running the same command; already-processed files are skipped.
+"""
 
 from __future__ import annotations
 
@@ -47,8 +62,10 @@ AUDIO_EXTENSIONS = {
     ".webm",
 }
 
+# Output-field types the annotator may request (mapped to a Gemini JSON schema).
 ALLOWED_FIELD_TYPES = {"string", "number", "integer", "boolean"}
 
+# Fallback output fields used when no CSV/spec design applies or a design fails.
 DEFAULT_OUTPUT_FIELDS: list[dict[str, Any]] = [
     {
         "name": "annotation",
@@ -67,6 +84,7 @@ DEFAULT_OUTPUT_FIELDS: list[dict[str, Any]] = [
     },
 ]
 
+# JSON schema the rewrite model must fill in when designing an annotation spec.
 DESIGN_META_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -115,6 +133,13 @@ DESIGN_META_SCHEMA: dict[str, Any] = {
 
 @dataclass(frozen=True)
 class MediaItem:
+    """One media file to annotate, paired with its CSV metadata row.
+
+    ``key`` is the stable identifier used in the state/results files (the file
+    name, or the relative POSIX path for recursive scans). ``row`` holds the
+    matching CSV columns and is an empty dict when there is no CSV.
+    """
+
     path: Path
     key: str
     row: dict[str, str] = field(default_factory=dict)
@@ -124,19 +149,26 @@ class RateLimitReached(Exception):
     """Raised when a Gemini request hits a quota/rate limit."""
 
 
+# ── Small utilities ─────────────────────────────────────────────────────────
+
+
 def now_iso() -> str:
+    """Return the current local time as an ISO-8601 string (second precision)."""
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def today_key() -> str:
+    """Return today's local date as an ISO string, used to key daily counters."""
     return datetime.now().astimezone().date().isoformat()
 
 
 def instruction_hash(instruction: str) -> str:
+    """Return a SHA-256 hex digest of *instruction* (used to detect changes)."""
     return hashlib.sha256(instruction.encode("utf-8")).hexdigest()
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write *payload* as pretty JSON, atomically (write to .tmp, then replace)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_suffix(path.suffix + ".tmp")
     temp_path.write_text(
@@ -147,6 +179,7 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def load_state(path: Path) -> dict[str, Any]:
+    """Load the JSON state file, or return a fresh skeleton if it is absent."""
     if not path.exists():
         return {
             "version": 1,
@@ -160,11 +193,13 @@ def load_state(path: Path) -> dict[str, Any]:
 
 
 def save_state(path: Path, state: dict[str, Any]) -> None:
+    """Stamp ``updated_at`` and persist *state* atomically."""
     state["updated_at"] = now_iso()
     atomic_write_json(path, state)
 
 
 def make_client() -> Any:
+    """Construct a google-genai client using the configured API key."""
     try:
         from google import genai
     except ImportError as exc:
@@ -175,6 +210,7 @@ def make_client() -> Any:
 
 
 def media_extensions(media_type: str) -> set[str]:
+    """Return the set of file extensions accepted for *media_type*."""
     if media_type == "image":
         return IMAGE_EXTENSIONS
     if media_type == "audio":
@@ -183,6 +219,7 @@ def media_extensions(media_type: str) -> set[str]:
 
 
 def discover_media(input_folder: Path, media_type: str, recursive: bool) -> list[Path]:
+    """Return media files of *media_type* in *input_folder*, sorted by key."""
     if not input_folder.exists() or not input_folder.is_dir():
         raise ConfigError(f"Input folder does not exist or is not a folder: {input_folder}")
 
@@ -197,6 +234,7 @@ def discover_media(input_folder: Path, media_type: str, recursive: bool) -> list
 
 
 def item_key(path: Path, input_folder: Path, recursive: bool) -> str:
+    """Return the stable key for *path*: relative POSIX path if recursive, else name."""
     if recursive:
         return path.relative_to(input_folder).as_posix()
     return path.name
@@ -209,7 +247,7 @@ def load_rows(
 
     Only the ``filename`` column is required. Other columns are passed through
     verbatim; empty cells are kept as empty strings. Each media file must have
-    exactly one row.
+    exactly one row (a mismatch with *expected_keys* raises ``ConfigError``).
     """
     if labels_csv is None:
         return {}
@@ -264,7 +302,11 @@ def csv_columns(labels_csv: Path | None) -> list[str]:
 
 
 def csv_sample_rows(labels_csv: Path | None, n: int = 5) -> list[dict[str, str]]:
-    """Return up to *n* CSV rows verbatim (including the filename column)."""
+    """Return up to *n* CSV rows verbatim (including the filename column).
+
+    These rows are shown to the rewrite model so it can design a spec grounded
+    in the actual data.
+    """
     if labels_csv is None:
         return []
     rows: list[dict[str, str]] = []
@@ -289,6 +331,12 @@ def configure_state(
     state_path: Path,
     recursive: bool = False,
 ) -> None:
+    """Record this run's configuration in *state*, guarding against reuse.
+
+    If the state file already exists and a core parameter (instruction, input
+    folder, media type, or labels CSV) differs from what was saved, this raises
+    ``ConfigError`` rather than silently mixing two runs in one file.
+    """
     current_hash = instruction_hash(raw_instruction)
     saved_hash = state.get("instruction_hash")
     saved_folder = state.get("input_folder")
@@ -331,7 +379,11 @@ def configure_state(
     )
 
 
+# ── Gemini response handling ──────────────────────────────────────────────────
+
+
 def response_text(response: Any) -> str:
+    """Return the text body of a google-genai response (best-effort)."""
     text = getattr(response, "text", None)
     if text is not None:
         return str(text)
@@ -339,6 +391,7 @@ def response_text(response: Any) -> str:
 
 
 def usage_metadata(response: Any) -> dict[str, Any] | None:
+    """Return the response's token-usage metadata as a plain dict, if present."""
     metadata = getattr(response, "usage_metadata", None)
     if metadata is None:
         return None
@@ -352,6 +405,10 @@ def usage_metadata(response: Any) -> dict[str, Any] | None:
 
 
 def parse_json_response(text: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse a JSON object from *text*, tolerating ```` ``` ```` code fences.
+
+    Returns ``(obj, None)`` on success or ``(None, error_message)`` on failure.
+    """
     stripped = text.strip()
     if stripped.startswith("```"):
         lines = stripped.splitlines()
@@ -379,6 +436,7 @@ def http_status_code(exc: Exception) -> int | None:
 
 
 def is_rate_limit_error(exc: Exception) -> bool:
+    """True if *exc* looks like a quota/rate-limit error (HTTP 429 or markers)."""
     if http_status_code(exc) == 429:
         return True
     message = str(exc).lower()
@@ -395,6 +453,7 @@ def is_rate_limit_error(exc: Exception) -> bool:
 
 
 def is_transient_error(exc: Exception) -> bool:
+    """True if *exc* looks transient (5xx or unavailable/deadline/timeout)."""
     if http_status_code(exc) in (500, 502, 503, 504):
         return True
     message = str(exc).lower()
@@ -410,6 +469,11 @@ def generate_with_retries(
     max_retries: int,
     base_sleep_seconds: float,
 ) -> Any:
+    """Run *call*, retrying transient errors with exponential backoff.
+
+    Rate-limit errors are re-raised immediately as ``RateLimitReached`` so the
+    caller can stop and save state; other non-transient errors propagate as-is.
+    """
     attempt = 0
     while True:
         try:
@@ -429,6 +493,9 @@ def generate_with_retries(
             attempt += 1
 
 
+# ── Annotation spec: design, validation, compilation ──────────────────────────
+
+
 def design_annotation_spec(
     client: Any,
     *,
@@ -440,7 +507,13 @@ def design_annotation_spec(
     max_retries: int,
     base_sleep_seconds: float,
 ) -> dict[str, Any]:
-    """Call the rewrite model to design instruction + columns + output schema."""
+    """Ask the rewrite model to design the annotation spec for a run.
+
+    Given the raw instruction and a CSV preview, returns a dict with
+    ``instruction``, ``input_columns`` and ``output_fields`` (see
+    :data:`DESIGN_META_SCHEMA`). Raises ``RuntimeError`` if the model does not
+    return valid JSON; callers typically fall back to :func:`default_spec`.
+    """
     csv_block: str
     if columns:
         sample_lines = [", ".join(f"{k}={v!r}" for k, v in row.items()) for row in sample_rows]
@@ -505,7 +578,11 @@ Return only the JSON object — no prose, no markdown fences.
 
 
 def validate_spec(spec: Any, available_columns: set[str]) -> str | None:
-    """Return None if *spec* is a usable annotation spec, else an error string."""
+    """Return None if *spec* is a usable annotation spec, else an error string.
+
+    Checks instruction text, input-column references (against
+    *available_columns* when non-empty), and output-field names/types/enums.
+    """
     if not isinstance(spec, dict):
         return "spec is not a JSON object"
     instruction = spec.get("instruction")
@@ -555,6 +632,7 @@ def validate_spec(spec: Any, available_columns: set[str]) -> str | None:
 
 
 def default_spec(raw_instruction: str, columns: list[str]) -> dict[str, Any]:
+    """Build a fallback spec: instruction as-is, all columns, default fields."""
     return {
         "instruction": raw_instruction,
         "input_columns": [
@@ -565,6 +643,11 @@ def default_spec(raw_instruction: str, columns: list[str]) -> dict[str, Any]:
 
 
 def compile_output_schema(output_fields: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compile *output_fields* into a Gemini ``response_schema`` JSON object.
+
+    Field order is preserved (it drives the GUI result columns); string fields
+    with ``enum_values`` become a constrained ``enum``; all fields are required.
+    """
     properties: dict[str, Any] = {}
     required: list[str] = []
     for field_def in output_fields:
@@ -590,7 +673,11 @@ def rewrite_instruction(
     max_retries: int,
     base_sleep_seconds: float,
 ) -> str:
-    """Legacy text-only instruction rewrite (kept for compatibility)."""
+    """Legacy text-only instruction rewrite (kept for compatibility).
+
+    Superseded by :func:`design_annotation_spec`, which also designs the output
+    schema; retained for callers that only need the rewritten text.
+    """
     prompt = f"""
 Rewrite the user's media annotation instruction into a clear, specific prompt for an
 automatic data labeling system.
@@ -628,7 +715,11 @@ def output_prompt(
     filename: str,
     row: dict[str, str],
 ) -> str:
-    """Render the per-file prompt using a designed annotation spec."""
+    """Render the per-file annotation prompt from a designed annotation spec.
+
+    Includes the rewritten instruction, the selected CSV metadata for this file
+    (empty values shown as ``(not provided)``), and the required output fields.
+    """
     instruction = spec["instruction"]
     input_columns = spec.get("input_columns", [])
     output_fields = spec.get("output_fields", [])
@@ -675,11 +766,16 @@ The JSON schema and field list below are the only output contract.
 """.strip()
 
 
+# ── Per-file annotation ───────────────────────────────────────────────────────
+
+
 def upload_file(client: Any, path: Path) -> Any:
+    """Upload a local media file to the Gemini Files API."""
     return client.files.upload(file=str(path))
 
 
 def delete_uploaded_file(client: Any, uploaded_file: Any) -> None:
+    """Delete a previously uploaded file; warn but never fail the run on error."""
     file_name = getattr(uploaded_file, "name", None)
     if not file_name:
         return
@@ -700,6 +796,12 @@ def annotate_item(
     base_sleep_seconds: float,
     keep_uploaded_files: bool,
 ) -> dict[str, Any]:
+    """Upload and annotate one media file, returning a JSONL-ready result record.
+
+    The result carries the parsed structured ``response`` (per the spec's
+    schema), the raw text, the file's CSV ``row``, and usage metadata. The
+    uploaded file is deleted afterward unless *keep_uploaded_files* is set.
+    """
     uploaded_file = generate_with_retries(
         lambda: upload_file(client, item.path),
         max_retries=max_retries,
@@ -746,6 +848,7 @@ def annotate_item(
 
 
 def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
+    """Append one JSON record as a line to *path* (creating parents as needed)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
@@ -779,6 +882,12 @@ def ensure_annotation_spec(
     columns: list[str],
     sample_rows: list[dict[str, str]],
 ) -> dict[str, Any]:
+    """Return the run's annotation spec, designing and persisting it if needed.
+
+    Reuses a valid spec already saved in *state*; otherwise designs one (or uses
+    :func:`default_spec` when ``--no-rewrite`` is set, the daily limit is hit, or
+    the design fails). Counts each design call against the rewrite daily limit.
+    """
     saved = state.get("annotation_spec")
     if isinstance(saved, dict) and validate_spec(saved, set(columns)) is None:
         return saved
@@ -834,7 +943,11 @@ def ensure_annotation_spec(
     return spec
 
 
+# ── CLI entry point ───────────────────────────────────────────────────────────
+
+
 def build_parser() -> argparse.ArgumentParser:
+    """Build the command-line argument parser for the annotator."""
     parser = argparse.ArgumentParser(
         description="Resumable Gemini annotator for folders of audio or image files."
     )
@@ -902,6 +1015,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run(args: argparse.Namespace) -> int:
+    """Execute one annotation run from parsed CLI *args*; return an exit code."""
     input_folder = args.input_folder.resolve()
     state_path = args.state_file.resolve()
     output_path = args.output_file.resolve()
@@ -1023,6 +1137,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    """Parse arguments, run, and translate errors into process exit codes."""
     parser = build_parser()
     args = parser.parse_args()
     try:
