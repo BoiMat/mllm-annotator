@@ -24,6 +24,7 @@ from .config import (
     store_api_key,
 )
 from .core import (
+    DEFAULT_OUTPUT_FIELDS,
     DEFAULT_PROCESS_MODEL,
     DEFAULT_REWRITE_MODEL,
     MediaItem,
@@ -31,15 +32,19 @@ from .core import (
     annotate_item,
     append_jsonl,
     configure_state,
+    csv_columns,
+    csv_sample_rows,
+    default_spec,
+    design_annotation_spec,
     discover_media,
     item_key,
     load_jsonl_by_filename,
-    load_labels,
+    load_rows,
     load_state,
     make_client,
-    rewrite_instruction,
     save_state,
     today_key,
+    validate_spec,
 )
 from .embedder import (
     EmbedSkipped,
@@ -69,6 +74,12 @@ class AnnotatorApp(ctk.CTk):
         self.worker_thread: threading.Thread | None = None
         self.stop_event = threading.Event()
         self.row_payloads: dict[str, dict[str, Any]] = {}
+        self.current_spec: dict[str, Any] | None = None
+        self.tree_columns: tuple[str, ...] = ()
+        self._spec_approved = False
+        self._proposed_input_columns: list[dict[str, Any]] = []
+        self._field_rows: list[dict[str, Any]] = []
+        self.propose_thread: threading.Thread | None = None
 
         # ── Embed tab state ──────────────────────────────────────────────────
         self.embed_folder_var = tk.StringVar()
@@ -188,7 +199,7 @@ class AnnotatorApp(ctk.CTk):
         ).grid(row=1, column=0, sticky="w", pady=(2, 0))
 
         self._build_inputs(scroll)
-        self._build_prompt(scroll)
+        self._build_spec(scroll)
         self._build_table(scroll)
         self._build_log(scroll)
 
@@ -780,27 +791,124 @@ class AnnotatorApp(ctk.CTk):
         self.instruction_text.grid(
             row=5, column=1, columnspan=2, sticky="ew", pady=(10, 6), padx=(0, 12)
         )
+        self._bind_local_scroll(self.instruction_text)
 
-        # Action buttons
+        # Action button (the run controls live under the Annotation Spec panel).
         actions = ctk.CTkFrame(panel, fg_color="transparent")
         actions.grid(row=6, column=1, columnspan=2, sticky="ew", pady=(6, 14), padx=(0, 12))
-        actions.columnconfigure(3, weight=1)
 
         self.preview_button = ctk.CTkButton(
             actions, text="Preview Files", width=120, command=self.preview
         )
         self.preview_button.grid(row=0, column=0, padx=(0, 8))
+
+    def _build_spec(self, parent: ctk.CTkFrame) -> None:
+        panel = ctk.CTkFrame(parent, corner_radius=10)
+        panel.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 10))
+        panel.columnconfigure(0, weight=1)
+
+        # ── Header with Propose / Approve actions ────────────────────────────
+        header_row = ctk.CTkFrame(panel, fg_color="transparent")
+        header_row.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 2))
+        header_row.columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            header_row,
+            text="Annotation Spec",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        ).grid(row=0, column=0, sticky="w")
+        self.propose_button = ctk.CTkButton(
+            header_row, text="Propose with Gemini", width=160,
+            command=self._propose_spec,
+        )
+        self.propose_button.grid(row=0, column=1, sticky="e", padx=(0, 8))
+        self.approve_button = ctk.CTkButton(
+            header_row, text="Approve & Build Table", width=170,
+            fg_color=("#16a34a", "#15803d"), hover_color=("#15803d", "#166534"),
+            command=self._approve_spec,
+        )
+        self.approve_button.grid(row=0, column=2, sticky="e")
+
+        ctk.CTkLabel(
+            panel,
+            text=(
+                "Click Propose to let Gemini design the rewritten instruction and "
+                "the output fields from your instruction (and CSV, if any). Review "
+                "and edit below, then Approve to build the results table."
+            ),
+            font=ctk.CTkFont(size=11),
+            text_color=("gray50", "gray70"),
+            justify="left",
+            wraplength=1000,
+        ).grid(row=1, column=0, sticky="w", padx=12, pady=(0, 8))
+
+        # ── Rewritten instruction ────────────────────────────────────────────
+        ctk.CTkLabel(
+            panel, text="Rewritten instruction", font=ctk.CTkFont(size=12, weight="bold")
+        ).grid(row=2, column=0, sticky="w", padx=12, pady=(0, 2))
+        self.spec_instruction_text = ctk.CTkTextbox(panel, height=110, corner_radius=6)
+        self.spec_instruction_text.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 8))
+        self._bind_local_scroll(self.spec_instruction_text)
+
+        # ── CSV columns used ─────────────────────────────────────────────────
+        cols_row = ctk.CTkFrame(panel, fg_color="transparent")
+        cols_row.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 8))
+        ctk.CTkLabel(
+            cols_row, text="CSV columns used:", font=ctk.CTkFont(size=12, weight="bold")
+        ).grid(row=0, column=0, sticky="w", padx=(0, 6))
+        self.spec_columns_label = ctk.CTkLabel(
+            cols_row, text="(none — media only)", font=ctk.CTkFont(size=12),
+            text_color=("gray40", "gray60"),
+        )
+        self.spec_columns_label.grid(row=0, column=1, sticky="w")
+
+        # ── Output fields editor ─────────────────────────────────────────────
+        fields_header = ctk.CTkFrame(panel, fg_color="transparent")
+        fields_header.grid(row=5, column=0, sticky="ew", padx=12, pady=(0, 2))
+        fields_header.columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            fields_header, text="Output fields", font=ctk.CTkFont(size=12, weight="bold")
+        ).grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(
+            fields_header, text="+ Add field", width=100,
+            fg_color="gray50", hover_color="gray40",
+            command=lambda: self._add_field_row(),
+        ).grid(row=0, column=1, sticky="e")
+
+        # Column captions for the field rows
+        caption = ctk.CTkFrame(panel, fg_color="transparent")
+        caption.grid(row=6, column=0, sticky="ew", padx=12, pady=(0, 2))
+        for col, (text, width) in enumerate(
+            [("Name", 160), ("Type", 110), ("Values (string only)", 220),
+             ("Description", 280), ("", 40)]
+        ):
+            lbl = ctk.CTkLabel(
+                caption, text=text, font=ctk.CTkFont(size=10),
+                text_color=("gray45", "gray65"), width=width, anchor="w",
+            )
+            lbl.grid(row=0, column=col, sticky="w", padx=(0, 6))
+
+        self.fields_container = ctk.CTkFrame(panel, fg_color="transparent")
+        self.fields_container.grid(row=7, column=0, sticky="ew", padx=12, pady=(0, 8))
+
+        # Start with the default fields so the table has columns before a run.
+        self._render_field_rows(DEFAULT_OUTPUT_FIELDS)
+
+        # ── Run controls (Start / Stop / progress), just above the Results ───
+        run_actions = ctk.CTkFrame(panel, fg_color="transparent")
+        run_actions.grid(row=8, column=0, sticky="ew", padx=12, pady=(0, 14))
+        run_actions.columnconfigure(2, weight=1)
+
         self.start_button = ctk.CTkButton(
-            actions,
+            run_actions,
             text="Start / Resume",
             width=140,
             fg_color=("#2563eb", "#1d4ed8"),
             hover_color=("#1d4ed8", "#1e40af"),
             command=self.start,
         )
-        self.start_button.grid(row=0, column=1, padx=(0, 8))
+        self.start_button.grid(row=0, column=0, padx=(0, 8))
         self.stop_button = ctk.CTkButton(
-            actions,
+            run_actions,
             text="Stop After Current",
             width=140,
             fg_color=("gray60", "gray40"),
@@ -808,20 +916,120 @@ class AnnotatorApp(ctk.CTk):
             state="disabled",
             command=self.stop,
         )
-        self.stop_button.grid(row=0, column=2, padx=(0, 16))
-        self.progress_bar = ctk.CTkProgressBar(actions, height=14)
-        self.progress_bar.grid(row=0, column=3, sticky="ew")
+        self.stop_button.grid(row=0, column=1, padx=(0, 16))
+        self.progress_bar = ctk.CTkProgressBar(run_actions, height=14)
+        self.progress_bar.grid(row=0, column=2, sticky="ew")
         self.progress_bar.set(0)
 
-    def _build_prompt(self, parent: ctk.CTkFrame) -> None:
-        panel = ctk.CTkFrame(parent, corner_radius=10)
-        panel.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 10))
-        panel.columnconfigure(0, weight=1)
-        ctk.CTkLabel(
-            panel, text="Rewritten Prompt", font=ctk.CTkFont(size=13, weight="bold")
-        ).grid(row=0, column=0, sticky="w", padx=12, pady=(10, 4))
-        self.rewritten_text = ctk.CTkTextbox(panel, height=100, corner_radius=6, state="disabled")
-        self.rewritten_text.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 12))
+    # ── Spec editor helpers ───────────────────────────────────────────────────
+
+    def _bind_local_scroll(self, textbox: ctk.CTkTextbox) -> None:
+        """Keep mouse-wheel scrolling inside *textbox* instead of the page.
+
+        Same trick as the results table: bind on the inner tk.Text instance and
+        return "break" so the CTkScrollableFrame's ``bind_all`` handler (the
+        "all" bindtag, dispatched last) does not also scroll the page.
+        """
+        inner = getattr(textbox, "_textbox", textbox)
+
+        def handler(event: tk.Event) -> str:
+            if event.num == 4:
+                delta = -1
+            elif event.num == 5:
+                delta = 1
+            else:
+                delta = -1 if event.delta > 0 else 1
+            inner.yview_scroll(delta, "units")
+            return "break"
+
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            inner.bind(sequence, handler)
+
+    def _render_field_rows(self, fields: list[dict[str, Any]]) -> None:
+        for child in self.fields_container.winfo_children():
+            child.destroy()
+        self._field_rows.clear()
+        for field_def in fields:
+            self._add_field_row(field_def)
+
+    def _add_field_row(self, field_def: dict[str, Any] | None = None) -> None:
+        field_def = field_def or {"name": "", "type": "string", "description": ""}
+        row = ctk.CTkFrame(self.fields_container, fg_color="transparent")
+        row.grid(sticky="ew", pady=2)
+
+        name_entry = ctk.CTkEntry(row, width=160)
+        name_entry.insert(0, str(field_def.get("name", "")))
+        name_entry.grid(row=0, column=0, padx=(0, 6))
+
+        type_menu = ctk.CTkOptionMenu(
+            row, width=110, values=["string", "number", "integer", "boolean"]
+        )
+        type_menu.set(field_def.get("type", "string"))
+        type_menu.grid(row=0, column=1, padx=(0, 6))
+
+        enum_entry = ctk.CTkEntry(row, width=220, placeholder_text="comma,separated")
+        enum_values = field_def.get("enum_values") or []
+        if enum_values:
+            enum_entry.insert(0, ", ".join(str(v) for v in enum_values))
+        enum_entry.grid(row=0, column=2, padx=(0, 6))
+
+        desc_entry = ctk.CTkEntry(row, width=280)
+        desc_entry.insert(0, str(field_def.get("description", "")))
+        desc_entry.grid(row=0, column=3, padx=(0, 6))
+
+        record: dict[str, Any] = {
+            "frame": row,
+            "name": name_entry,
+            "type": type_menu,
+            "enum": enum_entry,
+            "desc": desc_entry,
+        }
+        remove_btn = ctk.CTkButton(
+            row, text="✕", width=36, fg_color="gray50", hover_color="gray40",
+            command=lambda: self._remove_field_row(record),
+        )
+        remove_btn.grid(row=0, column=4)
+        self._field_rows.append(record)
+
+    def _remove_field_row(self, record: dict[str, Any]) -> None:
+        record["frame"].destroy()
+        if record in self._field_rows:
+            self._field_rows.remove(record)
+
+    def _read_spec_from_editor(self) -> dict[str, Any]:
+        instruction = self.spec_instruction_text.get("1.0", "end").strip()
+        output_fields: list[dict[str, Any]] = []
+        for record in self._field_rows:
+            name = record["name"].get().strip()
+            if not name:
+                continue
+            ftype = record["type"].get()
+            field_def: dict[str, Any] = {
+                "name": name,
+                "type": ftype,
+                "description": record["desc"].get().strip(),
+            }
+            enum_raw = record["enum"].get().strip()
+            if ftype == "string" and enum_raw:
+                values = [v.strip() for v in enum_raw.split(",") if v.strip()]
+                if values:
+                    field_def["enum_values"] = values
+            output_fields.append(field_def)
+        return {
+            "instruction": instruction,
+            "input_columns": self._proposed_input_columns,
+            "output_fields": output_fields,
+        }
+
+    def _show_spec_in_editor(self, spec: dict[str, Any]) -> None:
+        self._proposed_input_columns = spec.get("input_columns", []) or []
+        self.spec_instruction_text.delete("1.0", "end")
+        self.spec_instruction_text.insert("1.0", spec.get("instruction", ""))
+        cols = [str(c.get("name", "")) for c in self._proposed_input_columns]
+        self.spec_columns_label.configure(
+            text=", ".join(cols) if cols else "(none — media only)"
+        )
+        self._render_field_rows(spec.get("output_fields", []) or [])
 
     def _build_table(self, parent: ctk.CTkFrame) -> None:
         panel = ctk.CTkFrame(parent, corner_radius=10)
@@ -838,50 +1046,9 @@ class AnnotatorApp(ctk.CTk):
         tree_frame.columnconfigure(0, weight=1)
         tree_frame.rowconfigure(0, weight=1)
 
-        columns = (
-            "status",
-            "filename",
-            "label",
-            "annotation",
-            "label_status",
-            "corrected_label",
-            "confidence",
-            "notes",
-            "parse_error",
-        )
         self.tree = ttk.Treeview(
-            tree_frame, columns=columns, show="headings", selectmode="browse", height=12
+            tree_frame, columns=(), show="headings", selectmode="browse", height=12
         )
-        headings = {
-            "status": "Status",
-            "filename": "File",
-            "label": "Label",
-            "annotation": "Annotation",
-            "label_status": "Label Status",
-            "corrected_label": "Corrected Label",
-            "confidence": "Confidence",
-            "notes": "Notes",
-            "parse_error": "Parse Error",
-        }
-        widths = {
-            "status": 62,
-            "filename": 200,
-            "label": 270,
-            "annotation": 140,
-            "label_status": 72,
-            "corrected_label": 270,
-            "confidence": 58,
-            "notes": 320,
-            "parse_error": 130,
-        }
-        centered = {"status", "label_status", "confidence"}
-        for column in columns:
-            anchor = "center" if column in centered else "w"
-            self.tree.heading(column, text=headings[column], anchor=anchor)
-            self.tree.column(
-                column, width=widths[column], minwidth=60, stretch=True, anchor=anchor
-            )
-
         yscroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
         xscroll = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
@@ -895,6 +1062,26 @@ class AnnotatorApp(ctk.CTk):
         for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             self.tree.bind(sequence, self._on_tree_scroll)
 
+        self._configure_tree_columns([f["name"] for f in DEFAULT_OUTPUT_FIELDS])
+
+    def _configure_tree_columns(self, output_field_names: list[str]) -> None:
+        columns = ["status", "filename", *output_field_names, "parse_error"]
+        self.tree_columns = tuple(columns)
+        self.tree.configure(columns=columns)
+        centered = {"status", "confidence"}
+        widths = {"status": 70, "filename": 220, "parse_error": 150}
+        for col in columns:
+            anchor = "center" if col in centered else "w"
+            heading = (
+                "Status" if col == "status"
+                else "File" if col == "filename"
+                else "Parse Error" if col == "parse_error"
+                else col.replace("_", " ").title()
+            )
+            self.tree.heading(col, text=heading, anchor=anchor)
+            width = widths.get(col, 160)
+            self.tree.column(col, width=width, minwidth=60, stretch=True, anchor=anchor)
+
     def _build_log(self, parent: ctk.CTkFrame) -> None:
         panel = ctk.CTkFrame(parent, corner_radius=10)
         panel.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 20))
@@ -904,6 +1091,7 @@ class AnnotatorApp(ctk.CTk):
         ).grid(row=0, column=0, sticky="w", padx=12, pady=(10, 4))
         self.detail_text = ctk.CTkTextbox(panel, height=140, corner_radius=6, state="disabled")
         self.detail_text.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 12))
+        self._bind_local_scroll(self.detail_text)
 
     def _browse_folder(self) -> None:
         folder = filedialog.askdirectory(title="Choose data folder")
@@ -1058,9 +1246,9 @@ class AnnotatorApp(ctk.CTk):
             (path, item_key(path, paths["input_folder"], paths["recursive"]))
             for path in media_paths
         ]
-        labels = load_labels(paths["labels_csv"], {key for _, key in keyed})
+        rows = load_rows(paths["labels_csv"], {key for _, key in keyed})
         return [
-            MediaItem(path=path, key=key, label=labels.get(key))
+            MediaItem(path=path, key=key, row=rows.get(key, {}))
             for path, key in keyed
         ]
 
@@ -1073,12 +1261,24 @@ class AnnotatorApp(ctk.CTk):
             items = self._load_items(paths)
             state = load_state(paths["state_file"])
             results = self._load_results(paths["output_file"])
+            saved_spec = state.get("annotation_spec")
+            spec_note = ""
+            if isinstance(saved_spec, dict):
+                error = validate_spec(saved_spec, set(csv_columns(paths["labels_csv"])))
+                if error is None:
+                    # A previously designed/approved spec: load it and treat it
+                    # as approved so a resumed run does not need re-proposing.
+                    self.current_spec = saved_spec
+                    self._spec_approved = True
+                    self._show_spec_in_editor(saved_spec)
+                    self._configure_tree_columns(
+                        [f["name"] for f in saved_spec["output_fields"]]
+                    )
+                    spec_note = " Spec loaded from a previous run."
             self._populate_table(items, state, results)
-            rewritten = state.get("rewritten_instruction", "")
-            self._set_text(self.rewritten_text, str(rewritten) if rewritten else "")
             processed_count = len(state.get("processed", {}))
             self.status_var.set(
-                f"Found {len(items)} file(s). Already processed: {processed_count}."
+                f"Found {len(items)} file(s). Already processed: {processed_count}.{spec_note}"
             )
         except Exception as exc:  # noqa: BLE001 - show UI errors compactly.
             messagebox.showerror("Preview failed", str(exc))
@@ -1092,26 +1292,21 @@ class AnnotatorApp(ctk.CTk):
         self.tree.delete(*self.tree.get_children())
         self.row_payloads.clear()
         processed = state.get("processed", {})
+        field_cols = self.tree_columns[2:-1]
         for item in items:
             row = results.get(item.key)
             response = (row or {}).get("response") or {}
             parse_error = (row or {}).get("parse_error")
             status = "Done" if item.key in processed else "Pending"
-            values = (
-                status,
-                item.key,
-                item.label or "",
-                response.get("annotation", ""),
-                response.get("label_status", ""),
-                response.get("corrected_label", ""),
-                response.get("confidence", ""),
-                response.get("notes", ""),
-                parse_error or "",
-            )
+            values = [status, item.key]
+            for name in field_cols:
+                value = response.get(name, "")
+                values.append("" if value is None else str(value))
+            values.append(parse_error or "")
             self.tree.insert("", "end", iid=item.key, values=values)
             self.row_payloads[item.key] = row or {
                 "filename": item.key,
-                "label": item.label,
+                "row": item.row,
                 "response": response,
                 "parse_error": parse_error,
             }
@@ -1146,22 +1341,24 @@ class AnnotatorApp(ctk.CTk):
         if not self.tree.exists(key):
             return
         values = list(self.tree.item(key, "values"))
-        values[0] = status
-        self.tree.item(key, values=values)
-        self.tree.see(key)
+        if values:
+            values[0] = status
+            self.tree.item(key, values=values)
+            self.tree.see(key)
 
     def _set_row_result(self, key: str, result: dict[str, Any]) -> None:
         if not self.tree.exists(key):
             return
         response = result.get("response") or {}
-        values = list(self.tree.item(key, "values"))
-        values[0] = "Done" if not result.get("parse_error") else "Parse issue"
-        values[3] = response.get("annotation", "")
-        values[4] = response.get("label_status", "")
-        values[5] = response.get("corrected_label", "")
-        values[6] = response.get("confidence", "")
-        values[7] = response.get("notes", "")
-        values[8] = result.get("parse_error") or ""
+        field_cols = self.tree_columns[2:-1]
+        values = [
+            "Done" if not result.get("parse_error") else "Parse issue",
+            key,
+        ]
+        for name in field_cols:
+            value = response.get(name, "")
+            values.append("" if value is None else str(value))
+        values.append(result.get("parse_error") or "")
         self.tree.item(key, values=values)
         self.row_payloads[key] = result
         self.tree.see(key)
@@ -1176,10 +1373,22 @@ class AnnotatorApp(ctk.CTk):
             items = self._load_items(paths)
             state = load_state(paths["state_file"])
             results = self._load_results(paths["output_file"])
-            self._populate_table(items, state, results)
         except Exception as exc:  # noqa: BLE001 - show UI errors compactly.
             messagebox.showerror("Cannot start", str(exc))
             return
+
+        if not self._spec_approved or self.current_spec is None:
+            messagebox.showinfo(
+                "Approve a spec first",
+                "Click 'Propose with Gemini' in the Annotation Spec panel, review "
+                "the rewritten instruction and output fields, then click "
+                "'Approve & Build Table'. Proposing one now…",
+            )
+            self._propose_spec()
+            return
+
+        spec = self.current_spec
+        self._populate_table(items, state, results)
 
         self.stop_event.clear()
         self.start_button.configure(state="disabled")
@@ -1191,7 +1400,7 @@ class AnnotatorApp(ctk.CTk):
 
         self.worker_thread = threading.Thread(
             target=self._worker,
-            args=(paths, items),
+            args=(paths, items, spec),
             daemon=True,
         )
         self.worker_thread.start()
@@ -1200,7 +1409,9 @@ class AnnotatorApp(ctk.CTk):
         self.stop_event.set()
         self.status_var.set("Stop requested. Waiting for the current file to finish.")
 
-    def _worker(self, paths: dict[str, Any], items: list[MediaItem]) -> None:
+    def _worker(
+        self, paths: dict[str, Any], items: list[MediaItem], spec: dict[str, Any]
+    ) -> None:
         try:
             client = make_client()
             state = load_state(paths["state_file"])
@@ -1215,10 +1426,8 @@ class AnnotatorApp(ctk.CTk):
                 state_path=paths["state_file"],
             )
 
-            rewritten = self._ensure_rewritten_prompt(client, paths, state)
-            state["rewritten_instruction"] = rewritten
+            state["annotation_spec"] = spec
             save_state(paths["state_file"], state)
-            self.event_queue.put(("rewritten", rewritten))
 
             processed = state.setdefault("processed", {})
             pending = [item for item in items if item.key not in processed]
@@ -1261,7 +1470,7 @@ class AnnotatorApp(ctk.CTk):
                         client,
                         item=item,
                         media_type=paths["media_type"],
-                        rewritten_instruction=rewritten,
+                        spec=spec,
                         process_model=DEFAULT_PROCESS_MODEL,
                         max_retries=3,
                         base_sleep_seconds=5.0,
@@ -1297,59 +1506,96 @@ class AnnotatorApp(ctk.CTk):
         except Exception as exc:  # noqa: BLE001 - surface worker errors in the UI.
             self.event_queue.put(("error", str(exc)))
 
-    def _ensure_rewritten_prompt(
+    def _propose_spec(self) -> None:
+        """Design (or build a default) annotation spec and show it for review."""
+        if self.propose_thread and self.propose_thread.is_alive():
+            return
+        try:
+            paths = self._paths(require_instruction=True)
+        except ConfigError as exc:
+            messagebox.showerror("Cannot propose", str(exc))
+            return
+
+        columns = csv_columns(paths["labels_csv"])
+        sample_rows = csv_sample_rows(paths["labels_csv"])
+
+        if not paths["rewrite"]:
+            # No API call: build a default spec straight from the instruction.
+            spec = default_spec(paths["instruction"], columns)
+            self._on_spec_arrived(spec)
+            self.status_var.set(
+                "Default spec proposed (rewrite off). Review and Approve."
+            )
+            return
+
+        if not self._require_api_key():
+            return
+
+        self.propose_button.configure(state="disabled")
+        self.status_var.set("Asking Gemini to design the annotation spec…")
+        self._append_log("Designing annotation spec.")
+        self.propose_thread = threading.Thread(
+            target=self._propose_worker,
+            args=(paths, columns, sample_rows),
+            daemon=True,
+        )
+        self.propose_thread.start()
+
+    def _propose_worker(
+        self,
+        paths: dict[str, Any],
+        columns: list[str],
+        sample_rows: list[dict[str, str]],
+    ) -> None:
+        try:
+            client = make_client()
+            spec = self._design_spec_with_fallback(client, paths, columns, sample_rows)
+            self.event_queue.put(("spec", spec))
+        except RateLimitReached as exc:
+            self.event_queue.put(("propose_error", f"Rate/quota limit: {exc}"))
+        except Exception as exc:  # noqa: BLE001 - surface design errors in the UI.
+            self.event_queue.put(("propose_error", str(exc)))
+
+    def _design_spec_with_fallback(
         self,
         client: Any,
         paths: dict[str, Any],
-        state: dict[str, Any],
-    ) -> str:
-        saved = state.get("rewritten_instruction")
-        if saved:
-            return str(saved)
-        if not paths["rewrite"]:
-            state["rewritten_instruction"] = paths["instruction"]
-            state["rewrite_skipped"] = True
-            return paths["instruction"]
-
-        date = today_key()
-        rewrite_counts = state.setdefault("rewrite_daily_counts", {})
-        used_today = int(rewrite_counts.get(date, 0))
-        if used_today >= paths["rewrite_daily_limit"]:
-            raise ConfigError(
-                f"Rewrite daily limit reached for {date}: "
-                f"{used_today}/{paths['rewrite_daily_limit']}."
-            )
-
-        self.event_queue.put(("status", f"Rewriting prompt with {DEFAULT_REWRITE_MODEL}..."))
-        try:
-            rewritten = rewrite_instruction(
-                client,
-                raw_instruction=paths["instruction"],
-                rewrite_model=DEFAULT_REWRITE_MODEL,
-                max_retries=3,
-                base_sleep_seconds=5.0,
-            )
-        except Exception as exc:  # noqa: BLE001 - fallback to lighter model.
+        columns: list[str],
+        sample_rows: list[dict[str, str]],
+    ) -> dict[str, Any]:
+        for model in (DEFAULT_REWRITE_MODEL, DEFAULT_PROCESS_MODEL):
             self.event_queue.put((
-                "log",
-                f"{DEFAULT_REWRITE_MODEL} failed: {exc}. "
-                f"Falling back to {DEFAULT_PROCESS_MODEL}...",
+                "status", f"Designing annotation spec with {model}...",
             ))
-            self.event_queue.put((
-                "status",
-                f"Falling back to {DEFAULT_PROCESS_MODEL} for rewrite...",
-            ))
-            rewritten = rewrite_instruction(
-                client,
-                raw_instruction=paths["instruction"],
-                rewrite_model=DEFAULT_PROCESS_MODEL,
-                max_retries=3,
-                base_sleep_seconds=5.0,
-            )
-        rewrite_counts[date] = used_today + 1
-        state["rewritten_instruction"] = rewritten
-        state["rewrite_skipped"] = False
-        return rewritten
+            try:
+                spec = design_annotation_spec(
+                    client,
+                    raw_instruction=paths["instruction"],
+                    media_type=paths["media_type"],
+                    columns=columns,
+                    sample_rows=sample_rows,
+                    rewrite_model=model,
+                    max_retries=3,
+                    base_sleep_seconds=5.0,
+                )
+            except RateLimitReached:
+                raise
+            except Exception as exc:  # noqa: BLE001 - try next model or fallback.
+                self.event_queue.put((
+                    "log", f"Spec design with {model} failed: {exc}.",
+                ))
+                continue
+            error = validate_spec(spec, set(columns))
+            if error is not None:
+                self.event_queue.put((
+                    "log", f"Designed spec invalid ({error}); trying next model.",
+                ))
+                continue
+            return spec
+        self.event_queue.put((
+            "log", "Spec design failed; falling back to default schema.",
+        ))
+        return default_spec(paths["instruction"], columns)
 
     def _poll_events(self) -> None:
         try:
@@ -1360,8 +1606,13 @@ class AnnotatorApp(ctk.CTk):
                     self._append_log(str(payload))
                 elif kind == "log":
                     self._append_log(str(payload))
-                elif kind == "rewritten":
-                    self._set_text(self.rewritten_text, str(payload))
+                elif kind == "spec":
+                    self._on_spec_arrived(payload)
+                elif kind == "propose_error":
+                    self.propose_button.configure(state="normal")
+                    self.status_var.set("Spec proposal failed.")
+                    self._append_log(str(payload))
+                    messagebox.showerror("Spec proposal failed", str(payload))
                 elif kind == "row_status":
                     key, status = payload
                     self._set_row_status(key, status)
@@ -1387,6 +1638,48 @@ class AnnotatorApp(ctk.CTk):
         self.start_button.configure(state="normal")
         self.preview_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
+
+    def _on_spec_arrived(self, spec: dict[str, Any]) -> None:
+        """A proposed spec arrived: show it for review (not yet approved)."""
+        self.propose_button.configure(state="normal")
+        self._spec_approved = False
+        self._show_spec_in_editor(spec)
+        self.status_var.set(
+            "Spec proposed — review the instruction and output fields, then "
+            "click 'Approve & Build Table'."
+        )
+
+    def _approve_spec(self) -> None:
+        """Validate the edited spec, build the results table, and save it."""
+        try:
+            paths = self._paths(require_instruction=False)
+        except ConfigError as exc:
+            messagebox.showerror("Cannot approve", str(exc))
+            return
+
+        spec = self._read_spec_from_editor()
+        columns = csv_columns(paths["labels_csv"])
+        error = validate_spec(spec, set(columns))
+        if error is not None:
+            messagebox.showerror("Invalid spec", error)
+            return
+
+        self.current_spec = spec
+        self._spec_approved = True
+        self._configure_tree_columns([f["name"] for f in spec["output_fields"]])
+
+        try:
+            state = load_state(paths["state_file"])
+            state["annotation_spec"] = spec
+            save_state(paths["state_file"], state)
+            items = self._load_items(paths)
+            results = self._load_results(paths["output_file"])
+            self._populate_table(items, state, results)
+            self.status_var.set(
+                "Spec approved — Results table ready. Click Start / Resume."
+            )
+        except Exception as exc:  # noqa: BLE001 - surface UI errors compactly.
+            messagebox.showerror("Could not refresh table", str(exc))
 
     def _require_api_key(self, backend_id: str = DEFAULT_BACKEND) -> bool:
         """True if *backend_id* has a key; else show an error and return False."""

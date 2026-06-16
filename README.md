@@ -97,21 +97,36 @@ mllm-annotator-ui
 ```
 
 The GUI lets you browse for the data folder, choose audio or image mode,
-optionally select a `filename,label` CSV, write the instruction, preview the
-file table, and start or resume processing. It shows the rewritten prompt and
-updates each row as Gemini responses arrive, using the same JSONL result/state
-files as the CLI. A second tab embeds the media and shows an interactive 2-D
+optionally select a CSV, write the instruction, and preview the file table.
+
+The **Annotation Spec** panel drives the run in two steps:
+
+1. **Propose with Gemini** — Gemini designs a rewritten instruction, the CSV
+   columns to use, and the output fields (with any enum labels). They appear
+   in an editable form: a rewritten-instruction box and one row per output
+   field (name, type, allowed values, description). With "Rewrite prompt"
+   unchecked, a default spec is proposed without an API call.
+2. **Approve & Build Table** — once you are happy with the (optionally edited)
+   spec, this builds the Results table around your output fields.
+
+Then **Start / Resume** processes the files using the approved spec, updating
+each row as Gemini responses arrive and writing the same JSONL result/state
+files as the CLI. Resuming a previous run loads and re-uses its stored spec
+automatically. A second tab embeds the media and shows an interactive 2-D
 UMAP projection (zoom/pan toolbar, hover a point for its file name).
 
 ## CSV format
 
-The optional labels CSV must contain exactly one row per media file and these
-columns:
+The optional labels CSV may have any number of columns; only `filename` is
+required, and every media file must have exactly one matching row. Empty
+cells are allowed. Other columns are passed to Gemini, which decides which
+to use and how based on your instruction.
 
 ```csv
-filename,label
-audio_001.wav,expected transcription or label
-audio_002.wav,another label
+filename,manual_label,model_label
+audio_001.wav,cough,cough
+audio_002.wav,,not_cough
+audio_003.wav,snort,cough
 ```
 
 For `--recursive`, `filename` must be the relative path with forward slashes,
@@ -124,9 +139,29 @@ in `runs/state.json`. If the daily limit is reached or the API returns a
 quota/rate limit, run the same command again later or the next day — already
 processed files are skipped.
 
-The first run rewrites your natural-language instruction with `gemini-3.5-flash`
-and stores it in the state file. The media files are processed with
-`gemini-3.1-flash-lite`. Use `--no-rewrite` to skip the rewrite call.
+On the first run, `gemini-3.5-flash` designs an **annotation spec** from your
+instruction and any CSV columns: a rewritten instruction, the columns to pass
+per sample, and the output fields (with enum labels when your instruction
+implies them). The spec is stored in the state file and reused on resume; you
+can edit `state.json` (or the GUI Spec panel) to adjust it. Media files are
+processed with `gemini-3.1-flash-lite`. Use `--no-rewrite` to skip the design
+call and use a default schema (`annotation`, `confidence`, `notes`) with the
+instruction as-is.
+
+### Example: closed-set audio labeling
+
+Instruction:
+
+> Review these audio clips. Each clip is part of a recording of a horse. The
+> labels CSV has a `manual_label` column (the sound a human annotated, may be
+> empty) and a `model_label` column (a neural network's prediction of whether
+> the clip contains a cough). Output an `annotator_label` chosen from
+> `cough`, `snort`, or `grunt`, and a `confidence` between 0 and 1.
+
+Gemini will design a spec whose `output_fields` includes
+`annotator_label` (string with `enum_values: [cough, snort, grunt]`) and
+`confidence` (number), and pass `manual_label` and `model_label` to each
+per-sample call.
 
 Before spending API calls, you can validate the folder and optional CSV:
 

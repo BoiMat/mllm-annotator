@@ -6,7 +6,7 @@ backend-agnostic so additional providers can be added later.
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.1.2"
 
 from .config import (
     BACKENDS,
@@ -17,7 +17,14 @@ from .config import (
     has_api_key,
     store_api_key,
 )
-from .core import MediaItem, RateLimitReached
+from .core import (
+    MediaItem,
+    RateLimitReached,
+    compile_output_schema,
+    default_spec,
+    design_annotation_spec,
+    validate_spec,
+)
 
 __all__ = [
     "__version__",
@@ -26,6 +33,10 @@ __all__ = [
     "ConfigError",
     "MediaItem",
     "RateLimitReached",
+    "compile_output_schema",
+    "default_spec",
+    "design_annotation_spec",
+    "validate_spec",
     "get_api_key",
     "has_api_key",
     "store_api_key",
